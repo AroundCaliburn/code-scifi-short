@@ -11,18 +11,20 @@ SENSOR_WIDTH = 36.0
 CLIP_START, CLIP_END = 0.055, 46_000.0
 
 # The avenue runs north (+Y). The command platform is centered at (0, 585).
-# Smooth monumental Technocrane arc — zero erratic dips or yaw whips.
 # Frame, camera XYZ, aim XYZ, focal length in mm.
 _KEYS = (
-    (0, (-6.0, -26.0, 2.55), (-14.5, -10.0, 3.30), 38),
+    (0, (-5.8, -36.0, 2.48), (-13.0, -18.5, 3.20), 50),
     (120, (-5.1, -8.8, 2.63), (-13.0, 3.0, 3.36), 36),
-    (288, (-24.0, 46.0, 19.5), (4.0, 145.0, 5.5), 31),
-    (420, (-79.0, 129.0, 42.0), (24.0, 225.0, 2.8), 28),
-    (576, (-148.0, 275.0, 76.0), (8.0, 440.0, 22.0), 28),
-    (720, (-229.0, 421.0, 120.0), (-16.0, 581.0, 39.0), 27),
-    (864, (-235.0, 110.0, 215.0), (0.0, 690.0, 30.0), 28),
-    (1020, (-138.0, -680.0, 340.0), (0.0, 950.0, 20.0), 29),
-    (1151, (-168.0, -880.0, 435.0), (0.0, 1120.0, 14.0), 28),
+    (207, (-7.7, 19.6, 5.0), (-4.0, 43.0, 2.9), 29),
+    (288, (-12.8, 47.5, 13.7), (2.0, 98.0, 9.0), 24),
+    (420, (-9.4, 178.4, 12.25), (10.0, 213.0, 8.9), 24),
+    (528, (-21.0, 317.0, 18.2), (12.0, 371.0, 11.1), 24),
+    (576, (-51.0, 360.0, 35.0), (2.0, 481.0, 33.0), 26),
+    (720, (-205.0, 428.0, 91.0), (-11.0, 577.0, 51.0), 27),
+    (792, (-269.0, 412.0, 125.0), (2.0, 604.0, 126.0), 24),
+    (864, (-260.0, 309.0, 152.0), (0.0, 664.0, 134.0), 23),
+    (1020, (-141.0, -507.0, 281.0), (0.0, 899.0, 144.0), 22),
+    (1151, (-68.0, -1040.0, 405.0), (0.0, 1250.0, 180.0), 23),
 )
 _TIMES = np.array([row[0] for row in _KEYS])
 _VALUES = np.array([[*p, *aim, lens] for _, p, aim, lens in _KEYS])
@@ -104,14 +106,17 @@ def focus_settings(frame, pose):
     axis = aim / target_distance
     centers = np.array([(x, y, display_height(x) + 1.60) for x, y in HERO_GATE])
     gate_distance = max(1.4, float(np.median((centers - camera) @ axis)))
-    t = float(np.clip((frame - 136) / 173, 0, 1))
+    t = float(np.clip((frame - 140) / 94, 0, 1))
     follow = t**3 * (10 + t * (-15 + 6 * t))
     distance = (1 - follow) * gate_distance + follow * target_distance
     t, release = np.clip(((frame - 126) / 18, (frame - 148) / 19), 0, 1)
     rack = .91 * (t * t * (3 - 2 * t)) * (1 - release * release * (3 - 2 * release))
     hearth = np.asarray(DISPLAY_BRAZIER) + (0, 0, 1.14)
     pot_distance = max(1.5, float((hearth - camera) @ axis))
-    return distance + rack * (pot_distance - distance), 1.65 * (16 / 1.65)**follow + .32 * rack
+    depth = float(np.clip((frame - 280) / 310, 0, 1))
+    depth = depth**3 * (10 + depth * (-15 + 6 * depth))
+    aperture = 2.4 * (5.6 / 2.4)**follow * (13.5 / 5.6)**depth
+    return distance + rack * (pot_distance - distance), aperture + .32 * rack
 
 
 def picture_fade(frame):

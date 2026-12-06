@@ -226,37 +226,39 @@ def inner_ridge_walk(vertices, columns):
 
 
 def _drainage_relief(height, radial_step, arc_step):
-    """Trace short downhill runoff paths, then return incision depth."""
+    """Accumulate downhill runoff on eight neighbors before cutting the channels."""
     rows, columns = height.shape
     ids = np.arange(rows * columns).reshape(rows, columns)
-    slopes = []
-    destinations = []
-    for axis, offset, length in ((0, 1, radial_step), (0, -1, radial_step),
-                                  (1, 1, arc_step), (1, -1, arc_step)):
-        slope = (height - np.roll(height, offset, axis=axis)) / length
-        if axis == 0:
-            slope[0 if offset > 0 else -1] = -np.inf
-        slopes.append(slope)
-        destinations.append(np.roll(ids, offset, axis=axis))
-    choice = np.argmax(slopes, axis=0)[None, ...]
-    downhill = np.take_along_axis(np.stack(slopes), choice, axis=0)[0]
-    destination = np.take_along_axis(np.stack(destinations), choice, axis=0)[0]
-    destination = np.where(downhill > .012, destination, ids).ravel()
+    downhill = np.full_like(height, .012)
+    destination = ids.copy()
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+        length = np.hypot(dr * radial_step, dc * arc_step)
+        slope = (height - np.roll(height, (dr, dc), axis=(0, 1))) / length
+        if dr:
+            slope[0 if dr > 0 else -1] = -np.inf
+        faster = slope > downhill
+        destination[faster] = np.roll(ids, (dr, dc), axis=(0, 1))[faster]
+        downhill[faster] = slope[faster]
+    destination = destination.ravel()
+    draining = destination != ids.ravel()
+    outlets = destination[draining]
     running = np.ones(rows * columns)
     drainage = running.copy()
-    for _ in range(9):
-        running = .79 * np.bincount(destination, weights=running, minlength=running.size)
+    for _ in range(22):
+        running = .91 * np.bincount(outlets, weights=running[draining], minlength=running.size)
         drainage += running
-    return np.log1p(np.maximum(drainage.reshape(height.shape) - 2.35, 0))
+    cuts = np.log1p(np.maximum(drainage.reshape(height.shape) - 2.8, 0))
+    banks = (np.roll(cuts, 1, axis=1) + np.roll(cuts, -1, axis=1)) * .5
+    return .75 * cuts + .25 * banks
 
 
 def eroded_basin_ranges():
     """Yield three continuous annular height fields and a closed indexed mesh for each."""
     # Radii, half-width, principal relief and angular/radial sampling in meters.
     layers = (
-        ("Inner rocky foothills", 4230, 1560, 265, 1664, 91),
-        ("Middle canyon ridges", 6650, 2130, 515, 1536, 85),
-        ("Outer eroded peaks", 10050, 2940, 950, 1408, 77),
+        ("Inner rocky foothills", 4230, 1560, 265, 2048, 160),
+        ("Middle canyon ridges", 6650, 2130, 515, 1792, 140),
+        ("Outer eroded peaks", 10050, 2940, 950, 1536, 120),
     )
     for layer, (name, radius, width, relief, columns, rows) in enumerate(layers):
         theta = np.linspace(0, 2 * np.pi, columns, endpoint=False)[None, :]
@@ -267,22 +269,28 @@ def eroded_basin_ranges():
         x, y = radial * np.cos(theta), radial * np.sin(theta)
         x += 85 * np.sin(theta * 13 + run * 3.5 + layer)
         y += 91 * np.cos(theta * 8 + run * 2.8 - layer)
-        warp = _noise(x * .0011 + layer * 31, y * .0011, 2048) - .5
-        warped_x, warped_y = x + warp * 350, y - warp * 185
+        warp_x = _noise(x * .00082 + layer * 31, y * .00101, 4096) - .5
+        warp_y = _noise(x * .00106 - 21, y * .00084 + 17 * layer, 4096) - .5
+        folded = _noise(x * .0026 + 13, y * .0023 - layer * 31, 4096) - .5
+        warped_x, warped_y = x + warp_x * 620 + folded * 124, y + warp_y * 525 - folded * 94
         mass = _noise(warped_x * .00061 + 19 * layer, warped_y * .00067, 4096)
         fbm = np.zeros_like(x)
-        for frequency, gain in ((.0012, .48), (.0027, .27), (.0062, .15), (.014, .07), (.028, .03)):
-            grains = _noise(warped_x * frequency + layer * 13, warped_y * frequency, 4096)
+        weight = np.ones_like(x)
+        for frequency, gain in ((.0011, .46), (.0022, .27), (.0044, .15), (.0088, .083),
+                                (.0176, .047), (.0352, .024), (.0704, .012)):
+            grains = _noise(warped_x * frequency + layer * 13, warped_y * frequency * .87, 4096)
             ridge = 1 - np.abs(2 * grains - 1)
-            fbm += gain * ridge**1.72
+            fbm += gain * weight * ridge**1.47
+            weight = .37 + .63 * ridge
         ridge_line = .16 * np.sin(theta * 11 + layer) + .09 * np.sin(theta * 25 + 1.2)
         profile = np.maximum(0, 1 - np.abs(run - ridge_line) ** 1.25)
         profile *= _smooth(-1.0, -.70, run) * (1 - _smooth(.73, 1.0, run))
-        summit = relief * (.40 + .62 * mass + .49 * fbm)
+        spurs = np.maximum(0, fbm - .31)**1.45
+        summit = relief * (.39 + .62 * mass + .61 * fbm + .27 * spurs)
         floor = -225.0
         height = floor + (summit - floor) * profile
         channels = _drainage_relief(height, 2 * width / (rows - 1), 2 * np.pi * radius / columns)
-        height -= channels * profile * (9 + .021 * relief)
+        height -= channels * profile * (15 + .036 * relief)
         height[[0, -1], :] = floor
         verts = np.stack((x, y + 590.0, height), axis=-1).reshape(-1, 3)
         band, sector = np.indices((rows, columns))

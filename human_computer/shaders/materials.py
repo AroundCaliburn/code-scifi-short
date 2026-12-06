@@ -8,7 +8,7 @@ from sim.circuit_sim import (ATLAS_SIZE, CELL, COURT_TILE, DETAIL_GRID, MACRO_CE
 from sim.stage_layout import PYRAMID_CENTER, PYRAMID_HALF, PYRAMID_TOP, PYRAMID_TREAD
 from wlib.dae_loader import ASSETS
 
-IVORY = (.82, .78, .70, 1.0)
+IVORY = (.89, .85, .77, 1.0)
 INK = (.025, .025, .030, 1.0)
 
 
@@ -281,7 +281,7 @@ def _formation(tree, base, x, y, width, depth, origin, distance, coverage, state
     shadow = math(tree, "ADD", shadow, math(tree, "MULTIPLY", unresolved, math(tree, "SUBTRACT", .12, shadow)))
     cloth = math(tree, "ADD", cloth, math(tree, "MULTIPLY", unresolved, math(tree, "SUBTRACT", .129, cloth)))
     state = math(tree, "ADD", state, math(tree, "MULTIPLY", perturb, .26))
-    color = mix(tree, remap(tree, state, .39, .61), INK, IVORY)
+    color = mix(tree, remap(tree, state, .445, .555), INK, IVORY)
     grounded = mix(tree, math(tree, "MULTIPLY", coverage, shadow), base, (.024, .018, .015, 1))
     painted = mix(tree, math(tree, "MULTIPLY", coverage, cloth), grounded, color)
     relief = math(tree, "MULTIPLY", coverage, math(tree, "MULTIPLY", cloth, .59))
@@ -761,33 +761,92 @@ def ridge_material(snowline):
     sand.projection_blend = .43
     set_input(tree, sand.inputs["Vector"], projected.outputs[0])
 
-    bedding = math(tree, "ADD", elevation, math(tree, "MULTIPLY", x, .093))
-    bedding = math(tree, "ADD", bedding, math(tree, "MULTIPLY", y, -.056))
-    cracks = noise(tree, position, .018, 3.0, .66)
-    bedding = math(tree, "ADD", bedding, math(tree, "MULTIPLY", cracks, 17.0))
-    bed_cycles = math(tree, "MULTIPLY", bedding, .70)
-    seams = math(tree, "MULTIPLY", math(tree, "SINE", bed_cycles),
-                 remap(tree, noise(tree, position, .0081, 2.0), .24, .72, .3, 1))
+    fractures = tree.nodes.new("ShaderNodeTexVoronoi")
+    fractures.feature = "DISTANCE_TO_EDGE"
+    fractures.inputs["Scale"].default_value = .044
+    columns = combine(tree, math(tree, "ADD", x, math(tree, "MULTIPLY", elevation, .22)),
+                      math(tree, "SUBTRACT", y, math(tree, "MULTIPLY", elevation, .13)),
+                      math(tree, "MULTIPLY", elevation, .43))
+    set_input(tree, fractures.inputs["Vector"], columns)
+    crags = remap(tree, fractures.outputs["Distance"], .018, .12)
+    cracks = noise(tree, position, .019, 5.0, .68)
+    scree = noise(tree, position, .13, 3.0, .61)
+    runoff = noise(tree, columns, .027, 3.0, .69)
     slope = split(tree, geo.outputs["Normal"])[2]
-    exposed = remap(tree, slope, .35, .91, 1, 0)
-    sandstone = mix(tree, remap(tree, seams, -.62, .65), (.10, .071, .061, 1), (.48, .334, .214, 1))
-    rock = mix(tree, cracks, (.11, .084, .071, 1), (.34, .242, .158, 1))
+    exposed = remap(tree, slope, .30, .85, 1, 0)
+    sandstone = mix(tree, remap(tree, scree, .24, .79), (.14, .091, .064, 1), (.43, .315, .227, 1))
+    rock = mix(tree, math(tree, "MULTIPLY", crags, runoff), (.051, .060, .074, 1), (.26, .245, .21, 1))
     colored = mix(tree, exposed, sandstone, rock)
     base = mix(tree, .59, colored, sand.outputs["Color"], "MULTIPLY")
     weathered_line = math(tree, "ADD", elevation, math(tree, "MULTIPLY", math(tree, "SUBTRACT", cracks, .5), 88))
     high = remap(tree, weathered_line, snowline, snowline + 129)
-    shelf = remap(tree, slope, .39, .92, 0, 1)
-    drifts = math(tree, "MULTIPLY", high, math(tree, "MULTIPLY", shelf, remap(tree, cracks, .18, .76, .43, 1)))
+    shelf = remap(tree, slope, .33, .91, 0, 1)
+    gully = remap(tree, runoff, .31, .65, 1., .24)
+    drifts = math(tree, "MULTIPLY", high, math(tree, "MULTIPLY", shelf, gully))
     frost = mix(tree, remap(tree, cracks, .25, .75), (.33, .43, .51, 1), (.75, .80, .81, 1))
     set_input(tree, shader.inputs["Base Color"], mix(tree, drifts, base, frost))
     bump = tree.nodes.new("ShaderNodeBump")
     bump.inputs["Strength"].default_value = .52
     bump.inputs["Distance"].default_value = 6.7
-    set_input(tree, bump.inputs["Height"], math(tree, "ADD", cracks, math(tree, "MULTIPLY", seams, .44)))
+    chisel = math(tree, "ADD", math(tree, "MULTIPLY", crags, .41), math(tree, "MULTIPLY", scree, .16))
+    set_input(tree, bump.inputs["Height"], math(tree, "ADD", cracks, chisel))
     set_input(tree, shader.inputs["Normal"], bump.outputs[0])
     shader.inputs["Roughness"].default_value = .94
     shader.inputs["Specular IOR Level"].default_value = .105
     return mat
+
+
+def cauldron_volume(ignition, wind):
+    """Turbulent, wind-sheared blackbody flame and soot over the coal bed."""
+    mat, tree, _ = _new("Display hearth / turbulent blackbody fire and soot")
+    clock = tree.nodes.new("ShaderNodeValue").outputs[0]
+    position = tree.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
+    generated = tree.nodes.new("ShaderNodeTexCoord").outputs["Generated"]
+    x, y, z = (math(tree, "SUBTRACT", axis, origin) for axis, origin in zip(split(tree, position), ignition))
+    downwind = math(tree, "ADD", math(tree, "MULTIPLY", x, wind[0]), math(tree, "MULTIPLY", y, wind[1]))
+    across = math(tree, "SUBTRACT", math(tree, "MULTIPLY", y, wind[0]), math(tree, "MULTIPLY", x, wind[1]))
+    height = math(tree, "MAXIMUM", z, 0)
+    bend = math(tree, "MULTIPLY", math(tree, "POWER", height, 1.42), 1.25)
+    center = math(tree, "SUBTRACT", downwind, bend)
+    advected = combine(tree, math(tree, "SUBTRACT", center, math(tree, "MULTIPLY", clock, .087)),
+                       across, math(tree, "SUBTRACT", z, math(tree, "MULTIPLY", clock, .058)))
+    cells = noise(tree, advected, 5.8, 2.3, .67)
+    fine = noise(tree, advected, 14.2, 1.7, .61)
+    turbulent = math(tree, "ADD", math(tree, "MULTIPLY", cells, .72), math(tree, "MULTIPLY", fine, .28))
+    radial = math(tree, "SQRT", math(tree, "ADD", math(tree, "MULTIPLY", center, center),
+                                    math(tree, "MULTIPLY", across, across)))
+    fire_core = math(tree, "ADD", radial, math(tree, "MULTIPLY", height, .24))
+    taper = remap(tree, fire_core, .038, .272, 1., 0.)
+    tongues = remap(tree, turbulent, .355, .708)
+    edge = remap(tree, z, -.045, .035)
+    for axis in split(tree, generated):
+        bounds = math(tree, "MULTIPLY", remap(tree, axis, .04, .16), remap(tree, axis, .79, .96, 1., 0.))
+        edge = math(tree, "MULTIPLY", edge, bounds)
+    flame = math(tree, "MULTIPLY", edge, math(tree, "MULTIPLY", taper, tongues))
+    roll = noise(tree, advected, 2.6, 2.8, .64)
+    smoke_curve = math(tree, "SUBTRACT", center, math(tree, "MULTIPLY", height, .23))
+    radius = math(tree, "SQRT", math(tree, "ADD", math(tree, "MULTIPLY", smoke_curve, smoke_curve),
+                                     math(tree, "MULTIPLY", across, across)))
+    spread = math(tree, "ADD", .13, math(tree, "MULTIPLY", height, .39))
+    envelope = remap(tree, math(tree, "DIVIDE", radius, spread), .16, 1.25, 1., 0.)
+    soot = math(tree, "MULTIPLY", remap(tree, z, .07, .36), remap(tree, roll, .36, .72))
+    smoke = math(tree, "MULTIPLY", edge, math(tree, "MULTIPLY", envelope, soot))
+
+    volume = tree.nodes.new("ShaderNodeVolumePrincipled")
+    for attribute in ("Density Attribute", "Temperature Attribute"):
+        volume.inputs[attribute].default_value = ""
+    volume.inputs["Color"].default_value = (.24, .20, .18, 1)
+    volume.inputs["Anisotropy"].default_value = .36
+    set_input(tree, volume.inputs["Density"], math(tree, "ADD", math(tree, "MULTIPLY", flame, .16),
+                                                    math(tree, "MULTIPLY", smoke, 3.6)))
+    set_input(tree, volume.inputs["Temperature"], remap(tree, flame, 0., .68, 1200., 3400.))
+    set_input(tree, volume.inputs["Blackbody Intensity"], math(tree, "MULTIPLY", flame, 2.2))
+    output = tree.nodes.get("Material Output")
+    tree.links.remove(output.inputs["Surface"].links[0])
+    set_input(tree, output.inputs["Volume"], volume.outputs[0])
+    mat.cycles.volume_sampling = "DISTANCE"
+    mat.cycles.volume_step_rate = .46
+    return mat, clock
 
 
 def drifting_dust(name, strength, frequency, speed, gate):
@@ -819,9 +878,13 @@ def drifting_dust(name, strength, frequency, speed, gate):
     turbulence = combine(tree, math(tree, "MULTIPLY", shear, frequency[0]),
                          math(tree, "MULTIPLY", wy, frequency[1]), math(tree, "MULTIPLY", wz, frequency[2]))
     cloud = noise(tree, turbulence, 1.0, 3.3, .61)
-    filament = noise(tree, turbulence, 2.05, 1.7, .53)
-    clouds = math(tree, "ADD", math(tree, "MULTIPLY", cloud, .78), math(tree, "MULTIPLY", filament, .22))
-    banks = remap(tree, clouds, .467, .762)
+    along, across, height = split(tree, turbulence)
+    gusts = combine(tree, math(tree, "MULTIPLY", along, .58),
+                    math(tree, "ADD", math(tree, "MULTIPLY", across, 2.55),
+                         math(tree, "MULTIPLY", cloud, .63)), math(tree, "MULTIPLY", height, 1.32))
+    filament = noise(tree, gusts, 1.7, 1.9, .58)
+    clouds = math(tree, "ADD", math(tree, "MULTIPLY", cloud, .67), math(tree, "MULTIPLY", filament, .33))
+    banks = remap(tree, clouds, .445, .748)
     density = math(tree, "MULTIPLY", edge, math(tree, "MULTIPLY", clearance, banks))
     volume = tree.nodes.new("ShaderNodeVolumePrincipled")
     volume.inputs["Density Attribute"].default_value = ""
@@ -880,13 +943,17 @@ def hoof_dust():
     uv = tree.nodes.new("ShaderNodeTexCoord").outputs["UV"]
     info = tree.nodes.new("ShaderNodeObjectInfo")
     u, v, _ = split(tree, uv)
-    point = combine(tree, u, v, math(tree, "MULTIPLY", info.outputs["Random"], 8))
+    point = combine(tree, math(tree, "ADD", u, math(tree, "MULTIPLY", v, .35)), v,
+                    math(tree, "MULTIPLY", info.outputs["Random"], 8))
     radius = tree.nodes.new("ShaderNodeVectorMath")
     radius.operation = "DISTANCE"
     set_input(tree, radius.inputs[0], uv)
     radius.inputs[1].default_value = (.5, .5, 0)
     edge = remap(tree, radius.outputs["Value"], .08, .49, 1, 0)
-    clouds = remap(tree, noise(tree, point, 4.7, 3.2, .67), .25, .74, .04, 1)
+    curls = noise(tree, point, 3.6, 3.0, .68)
+    wisps = noise(tree, combine(tree, math(tree, "MULTIPLY", u, .65), v, curls), 7.2, 2.0, .62)
+    billows = math(tree, "ADD", math(tree, "MULTIPLY", curls, .77), math(tree, "MULTIPLY", wisps, .23))
+    clouds = remap(tree, billows, .26, .72, .015, 1)
     density = math(tree, "MULTIPLY", edge, math(tree, "MULTIPLY", clouds, info.outputs["Alpha"]))
     shader.inputs["Base Color"].default_value = (.53, .42, .29, 1)
     shader.inputs["Roughness"].default_value = 1

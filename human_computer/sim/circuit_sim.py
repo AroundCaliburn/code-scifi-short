@@ -1,6 +1,8 @@
 """Clocked CPU and world-addressed RGBA atlas for every frame of the shot."""
 import argparse
 from dataclasses import dataclass
+from functools import lru_cache
+from math import cos, exp, pi, sin
 from pathlib import Path
 import tempfile
 
@@ -59,6 +61,8 @@ class Messenger:
     direction: str
     chariot: bool = False
     leader: bool = True
+    velocity: tuple[float, float] = (0., 0.)
+    visibility: float = 1.
 
 
 def ripple_add(a, b, width=8):
@@ -598,7 +602,7 @@ class Circuit:
             return self._execution_values
         tick, phase = np.divmod(frame - np.arange(EXECUTION_DELAYS), CLOCK_PERIOD)
         lane, row, bit = np.ogrid[:EXECUTION_LANES, :CACHE_ROWS, :WORD_BITS]
-        tick = tick[None, :, None] + CPU_HISTORY
+        tick = tick[None, :, None].astype(np.intp) + CPU_HISTORY
         phase = phase[None, :, None, None]
         lhs, rhs, propagate, generate, carry, result, address = np.moveaxis(self.instructions[tick, lane], -1, 0)
         lhs, rhs, propagate, generate, carry, result, address = (
@@ -628,7 +632,7 @@ class Circuit:
         macro = atlas[:, :MACRO_SIZE]
         macro[..., 0] = flag_states(frame, self.macro_delay)
         packet = np.mod(frame - self.bus_delay + 12.0, CLOCK_PERIOD) - 12.0
-        payload = (self.instructions[frame // CLOCK_PERIOD + CPU_HISTORY, 0, 5] & 255) / 255
+        payload = (self.instructions[int(frame // CLOCK_PERIOD) + CPU_HISTORY, 0, 5] & 255) / 255
         macro[..., 1] = self.macro_bus * (0.14 + (.55 + .29 * payload) * np.exp(-0.5 * (packet / 2.5) ** 2))
         macro[..., 2] = self.macro_kinds
         macro[..., 3] = self.macro_presence
@@ -667,34 +671,42 @@ class Circuit:
         return np.column_stack((x[present], y[present], np.zeros(present.sum()))).astype(np.float32)
 
 
+@lru_cache(maxsize=320)
 def cavalry_messengers(frame):
-    """Twenty bidirectional messenger packets on separate lanes, with no route resets."""
+    """Twenty timed charges with an off-deck hidden interval at each loop seam."""
     time = frame / FPS
     riders = []
     for road, cross_y in enumerate((None, *CROSS_BUSES)):
         main = cross_y is None
         for sign in (1, -1):
-            # Cross traffic passes the spine in the gaps between its packet formations.
-            starts = (8., 38., 68., 98.) if main else ((41.7, 10.1, 5.5), (28.5, 23.2, 3.05))[road - 1]
+            # Cross traffic passes through the gaps between the two spine columns.
+            starts = (-9., 79., 164., 251.) if main else ((13.7, 17.9, 22.4), (13.7, 18.2, 22.65))[road - 1]
             sizes = (3, 3, 3, 2) if main else (3, 2, 2)
             carts = (0, 2) if main or sign > 0 else (1,)
             for packet, (start, size) in enumerate(zip(starts, sizes)):
-                pace = (6.64 if main else 7.32) + .16 * ((packet + road) % 3)
-                if road == 2 and packet == 2:
-                    pace = 7.0
-                along = start + time * pace if main else (time - start) * pace
+                pace = 18.0 if main else 18.75
+                length = 430. if main else 670.
+                along = start + time * pace if main else length * .5 + (time - start) * pace
                 for rank in range(size):
                     index = len(riders)
                     lag = (0., 6.6, 7.4)[rank]
                     flank = (0., -1.29, 1.29)[rank]
-                    across = sign * (3.63 if main else 3.06) + flank + .13 * np.sin(time * 1.35 + index * .76)
-                    along_lane = sign * (along - lag)
-                    x, y = ((across, along_lane + (448. if sign < 0 else 0.)) if main
-                            else (along_lane, cross_y - across))
-                    strength = .53 + .47 * np.exp(-.5 * (((frame - 5 * index + 12) % 24 - 12) / 2.1)**2)
-                    riders.append(Messenger(x, y, time * 5 * np.pi + index * 1.62, strength,
-                                             "main" if main else "cross", rank == 0 and packet in carts, rank == 0))
-    return riders
+                    sway = time * 1.35 + index * .76
+                    across = sign * (3.63 if main else 3.06) + flank + .13 * sin(sway)
+                    distance = (along - lag + 14.) % (length + 28.) - 14.
+                    start_edge = 6.2 if rank == 0 and packet in carts else 2.0
+                    edge = max(0., min(1., (distance - start_edge) / 4.5, (length - 2.5 - distance) / 4.5))
+                    visibility = edge * edge * (3 - 2 * edge)
+                    start_of_deck = (32. if sign > 0 else 462.) if main else -sign * 335.
+                    lane = start_of_deck + sign * distance
+                    side_speed = .1755 * cos(sway)
+                    (x, y), velocity = (((across, lane), (side_speed, sign * pace)) if main
+                                        else ((lane, cross_y - across), (sign * pace, -side_speed)))
+                    strength = .57 + .43 * exp(-.5 * (((frame - 5 * index + 12) % 24 - 12) / 2.1)**2)
+                    riders.append(Messenger(x, y, time * 6.8 * pi + index * 1.62, strength,
+                                             "main" if main else "cross", rank == 0 and packet in carts, rank == 0,
+                                             velocity, visibility))
+    return tuple(riders)
 
 
 def export(atlas, destination):
@@ -771,9 +783,9 @@ def self_test():
     for f in range(0, FRAME_COUNT, 12):
         couriers = cavalry_messengers(f)
         assert len(couriers) == 50 and sum(rider.chariot for rider in couriers) == 10
-        centers = np.array([(rider.x, rider.y) for rider in couriers])
+        centers = np.array([(rider.x, rider.y) for rider in couriers if rider.visibility > .01])
         lag = centers[:, None, :] - centers[None, :, :]
-        assert np.min(np.sum(lag**2, axis=-1) + np.eye(len(couriers)) * 100) > 2.4**2
+        assert np.min(np.sum(lag**2, axis=-1) + np.eye(len(centers)) * 100) > 2.4**2
     assert len(sim.mid_stations()) >= 16_000
     north = PYRAMID_CENTER[1]
     assert wave_delay(1400, north) > wave_delay(900, north) > wave_delay(400, north)

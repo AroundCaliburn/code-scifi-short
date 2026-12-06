@@ -23,7 +23,8 @@ from shaders.atmosphere import (  # noqa: E402
     solar_azimuth_sweep, weather_skies, weather_weights,
 )
 from shaders.materials import (  # noqa: E402
-    airborne_mote, asset_material, cloud_gobo, die_plinth_material, die_slate_material, display_stone, drifting_dust,
+    airborne_mote, asset_material, cauldron_volume, cloud_gobo, die_plinth_material, die_slate_material,
+    display_stone, drifting_dust,
     flag_cloth, ground_material, hero_brazier_material, hoof_dust, image_file, math, remap, ridge_material,
     set_input, snow_drift_material, solid, spine_paving, stone_material, wire_material,
 )
@@ -35,7 +36,9 @@ from sim.stage_layout import (  # noqa: E402
     CAUSEWAY_DECK, CAUSEWAY_WIDTH, CROSS_BUSES, HERO_GATE, PITS, PYLONS, PYRAMID_CENTER, PYRAMID_TOP,
     deck_height, display_height, display_stations, pit_stations, pyramid_stations,
 )
-from wlib.cavalry import build_chariot, copy_horse, load_horse, saddle_harness  # noqa: E402
+from wlib.cavalry import (  # noqa: E402
+    build_charge_pennant, build_chariot, copy_horse, load_horse, saddle_harness, update_charge_pennant,
+)
 from wlib.dae_loader import ASSETS  # noqa: E402
 from wlib.geometry import MeshBuilder, R, T, oval  # noqa: E402
 from wlib.pyramid import (  # noqa: E402
@@ -43,26 +46,28 @@ from wlib.pyramid import (  # noqa: E402
     build_display_hearth, build_display_snowdrifts, build_great_wall, build_pyramid, imported_structure,
 )
 from wlib.soldier import (  # noqa: E402
-    SIGNAL_FLAG_SCALE, SIGNAL_HANDS, build_flag, build_hero_fittings, build_soldier, move_hero_arms,
+    RANK_WIND_PHASES, SIGNAL_FLAG_SCALE, SIGNAL_HANDS, build_flag, build_hero_fittings, build_soldier, move_hero_arms,
     signal_arm_angle, signal_flag_angles, signal_grip, update_hero_flag,
 )
 
 SEED = 2606
 SHUTTER = .45
+BLIZZARD_WIND = (.91, .38, -.17)
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--frames", help="Comma-separated frame numbers, default 120,420,720,1020")
+    parser.add_argument("--frames", help="Comma-separated output frame indices, defaults to the four anchor times.")
     parser.add_argument("--start", type=int)
     parser.add_argument("--end", type=int)
     parser.add_argument("--samples", type=int, default=32)
+    parser.add_argument("--fps", type=int, choices=(FPS, 60), default=FPS)
     parser.add_argument("--res", default=f"{RESOLUTION[0]}x{RESOLUTION[1]}")
     parser.add_argument("--mode", choices=("final", "clay", "wireframe"), default="final")
     parser.add_argument("--device", choices=("auto", "METAL", "CPU"), default="auto")
     parser.add_argument("--sky", choices=("auto", "glsl", "numpy"), default="auto")
     parser.add_argument("--no-motion-blur", action="store_true", help="Evaluate the center frame only.")
-    parser.add_argument("--out-dir", type=Path, default=PROJECT / "renders/anchors/v11_1")
+    parser.add_argument("--out-dir", type=Path, default=PROJECT / "renders/anchors/v12")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     try:
         size = tuple(map(int, args.res.lower().split("x")))
@@ -75,9 +80,10 @@ def parse_args():
         elif args.start is not None:
             frames = tuple(range(args.start, args.end + 1))
         else:
-            frames = ANCHORS
-        if not frames or min(frames) < 0 or max(frames) >= FRAME_COUNT:
-            raise ValueError(f"Frames must be between 0 and {FRAME_COUNT - 1} and in valid order.")
+            frames = tuple(frame * args.fps // FPS for frame in ANCHORS)
+        last = FRAME_COUNT * args.fps // FPS - 1
+        if not frames or min(frames) < 0 or max(frames) > last:
+            raise ValueError(f"Frames must be between 0 and {last} and in valid order.")
     except ValueError as exc:
         parser.error(str(exc))
     args.frames, args.res = frames, size
@@ -445,8 +451,10 @@ def regiment(layer, circuit, template, flags, display, close_indices):
                          ("far_body", occupied), ("lod_bias_m", lod_bias)):
         attr = mesh.attributes.new(name, "FLOAT", "POINT")
         attr.data.foreach_set("value", np.ascontiguousarray(values, dtype=np.float32))
+    wind_phase = mesh.attributes.new("wind_phase", "INT", "POINT")
+    wind_phase.data.foreach_set("value", np.arange(len(points), dtype=np.int32) % RANK_WIND_PHASES)
     for (hand, _), arm in zip(SIGNAL_HANDS, template.arms):
-        for name in ("shoulder", "grip", "arm_euler", "flag_euler"):
+        for name in ("shoulder", "grip", "arm_euler", "flag_euler", "flag_scale"):
             mesh.attributes.new(f"{hand}_{name}", "FLOAT_VECTOR", "POINT")
         write_station_vectors(mesh, f"{hand}_shoulder", station_offset(arm.shoulder, yaw))
     mesh.update()
@@ -484,22 +492,32 @@ def regiment(layer, circuit, template, flags, display, close_indices):
         asset.location.z = -14_000
         tree.links.new(_geo_object(tree, asset).outputs["Geometry"], body.inputs[0])
     instances = tree.nodes.new("GeometryNodeJoinGeometry")
-    items = [(source, body.outputs[0], directions.outputs[0], 1.)]
-    for (hand, _), arm, flag in zip(SIGNAL_HANDS, template.arms, flags):
-        for asset, origin, rotation, scale in ((arm.object, "shoulder", "arm_euler", 1.),
-                                                (flag, "grip", "flag_euler", SIGNAL_FLAG_SCALE)):
-            asset.location.z = -14_000
+    items = [(source, body.outputs[0], directions.outputs[0], (1., 1., 1.), False)]
+    for (hand, _), arm, pennants in zip(SIGNAL_HANDS, template.arms, flags):
+        choices = tree.nodes.new("GeometryNodeGeometryToInstance")
+        for flag in pennants:
+            flag.location.z = -14_000
+            tree.links.new(_geo_object(tree, flag).outputs["Geometry"], choices.inputs["Geometry"])
+        arm.object.location.z = -14_000
+        sleeve = _geo_object(tree, arm.object).outputs["Geometry"]
+        for geometry, origin, rotation, scale, pick in (
+            (sleeve, "shoulder", "arm_euler", (1., 1., 1.), False),
+            (choices.outputs["Instances"], "grip", "flag_euler", field(f"{hand}_flag_scale", "FLOAT_VECTOR"), True),
+        ):
             pivot = tree.nodes.new("GeometryNodeSetPosition")
             set_input(tree, pivot.inputs["Geometry"], source)
             set_input(tree, pivot.inputs["Offset"], field(f"{hand}_{origin}", "FLOAT_VECTOR"))
-            items.append((pivot.outputs[0], _geo_object(tree, asset).outputs["Geometry"],
-                          field(f"{hand}_{rotation}", "FLOAT_VECTOR"), scale))
-    for stations, geometry, rotation, scale in items:
+            items.append((pivot.outputs[0], geometry, field(f"{hand}_{rotation}", "FLOAT_VECTOR"), scale, pick))
+    phase_index = field("wind_phase", "INT")
+    for stations, geometry, rotation, scale, pick in items:
         node = tree.nodes.new("GeometryNodeInstanceOnPoints")
         set_input(tree, node.inputs["Points"], stations)
         set_input(tree, node.inputs["Instance"], geometry)
         set_input(tree, node.inputs["Rotation"], rotation)
-        set_input(tree, node.inputs["Scale"], (scale,) * 3)
+        set_input(tree, node.inputs["Scale"], scale)
+        if pick:
+            node.inputs["Pick Instance"].default_value = True
+            set_input(tree, node.inputs["Instance Index"], phase_index)
         tree.links.new(node.outputs[0], instances.inputs[0])
     set_input(tree, output, instances.outputs[0])
     obj.modifiers.new("Wind-shaped linen keyed to the shared clock", "NODES").node_group = tree
@@ -526,28 +544,34 @@ def _flame_mesh(layer, palette):
     return mesh
 
 
-def display_hearth(layer, light_layer, fire):
+def display_hearth(layer, light_layer, fire, architecture):
     build_display_foreground().to_blender("Display Array / hewn terraces and brazier parapet", layer,
-                                           [display_stone(), display_stone(mortar=True)])
+                                           [display_stone(), display_stone(mortar=True), *architecture])
     vessel = imported_structure("han_temple_cauldron.dae", DISPLAY_BRAZIER_HEIGHT, hero_brazier_material())
     pot = add_geometry(layer, "Display foreground / bronze cauldron", vessel, DISPLAY_BRAZIER)
     pot.rotation_euler.z = -.28
     bevel = pot.modifiers.new("Soft cast bronze edges", "BEVEL")
     bevel.width, bevel.segments = .008, 2
-    fuel, flames = build_display_hearth()
+    fuel = build_display_hearth()
     coal = solid("Display hearth / charcoal", (.031, .020, .016), 0, .94, 42)
     ember = solid("Display hearth / hot coals", (1, .062, .009), rough=.85, emission=3.4)
     x, y, z = DISPLAY_BRAZIER
     bed = fuel.to_blender("Display foreground / ember bed", layer, [coal, ember, fire[0]])
     bed.location = (x, y, z)
-    tongues = flames.to_blender("Display foreground / flame tips", layer, fire)
-    tongues.location = (x, y, z + .972)
+    ignition = (x, y, z + .972)
+    fire_material, clock = cauldron_volume(ignition, BLIZZARD_WIND)
+    bounds = MeshBuilder()
+    bounds.box((2.80, 1.65, 1.55), T(.47, .20, .48))
+    plume = bounds.to_blender("Display foreground / wind-sheared fire and smoke", layer, [fire_material])
+    plume.location = ignition
+    plume.visible_shadow = False
+    plume.cycles.use_motion_blur = False
     lamp = light(light_layer, "Display brazier / flickering golden bounce", "POINT",
                  (1, .43, .14), 225, (x, y, z + 1.13), .27)
     rim = light(light_layer, "Display / raking warm rim", "AREA", (1, .70, .37), 425, (-8.8, 9.8, 4.95))
     rim.data.shape, rim.data.size = "DISK", 3.6
     rim.rotation_euler = (Vector((-12.2, -.45, 2.78)) - rim.location).to_track_quat("-Z", "Y").to_euler()
-    return tongues, lamp
+    return plume, lamp, clock
 
 
 def tower_hearth(layer, light_layer, flame_mesh, bronze):
@@ -588,7 +612,7 @@ def pyramid(layer, light_layer, stone, structures, fire_mesh, guard):
     return braziers
 
 
-def cavalry(layer, source_layer, light_layer, armor, helmet, poles, fire_materials, structures):
+def cavalry(layer, source_layer, light_layer, armor, helmet, poles, fire_materials, structures, frame_scale):
     horse_source = load_horse(source_layer)
     saddle = saddle_harness(poles, source_layer)
     saddle.location.z = -14_000
@@ -603,6 +627,9 @@ def cavalry(layer, source_layer, light_layer, armor, helmet, poles, fire_materia
     prop.location.z = -14_000
     output = []
     phases = {}
+    streamers = {}
+    charge_red = solid("Courier pennants / cinnabar-dyed silk", (.29, .026, .018), 0., .71, 42)
+    charge_hem = solid("Courier pennants / warm gold binding", (.40, .15, .035), .22, .68, 66)
     for index, courier in enumerate(cavalry_messengers(0)):
         root = bpy.data.objects.new(f"Courier {index + 1}", None)
         layer.objects.link(root)
@@ -611,9 +638,10 @@ def cavalry(layer, source_layer, light_layer, armor, helmet, poles, fire_materia
         if phase in phases:
             sample = phases[phase]
             horse = add_geometry(layer, name, sample.data, parent=root)
+            horse.rotation_mode = "XYZ"
             horse.location, horse.scale, horse.rotation_euler = sample.location, sample.scale, sample.rotation_euler
         else:
-            horse = copy_horse(horse_source, layer, name, root, phase=phase * 5)
+            horse = copy_horse(horse_source, layer, name, root, phase=phase * 5, frame_scale=frame_scale)
             phases[phase] = horse
         horse.cycles.use_deform_motion = True
         horse.cycles.motion_steps = 1
@@ -627,13 +655,23 @@ def cavalry(layer, source_layer, light_layer, armor, helmet, poles, fire_materia
         add_geometry(layer, f"Courier {index + 1} / signal torch", prop.data, (.29, .22, 2.26), root)
         if courier.chariot:
             add_geometry(layer, f"Courier {index + 1} / Han chariot", cart, (0, -2.24, -.04), root)
+        name = f"Courier {index + 1} / streaming lance pennant"
+        if phase not in streamers:
+            pennant = build_charge_pennant(name, layer, (*poles, charge_red, charge_hem), phase * .73)
+            streamers[phase] = pennant
+            pennant.parent = root
+        else:
+            pennant = add_geometry(layer, name, streamers[phase].data, parent=root)
+        pennant.location = (-.31, -.28, 1.13)
+        pennant.cycles.use_deform_motion = True
+        pennant.cycles.motion_steps = 1
         lamp = None
         if courier.leader:
-            lamp = light(light_layer, f"Courier {index + 1} / bounce", "POINT", (1, .25, .06), 118, (0, 0, 0), .36)
+            lamp = light(light_layer, f"Courier {index + 1} / bounce", "POINT", (1, .34, .085), 170, (0, 0, 0), .34)
             lamp.parent = root
             lamp.location = (.29, .22, 2.49)
         output.append((root, crew, lamp))
-    return output
+    return output, tuple(streamers.values())
 
 
 SLATE_ROUTES = ((-10, 10, -242, -41), (-11, 11, 719, 4160),
@@ -689,9 +727,11 @@ def ground_assets(layer, palette, flame_palette, fire_mesh, signal, floorplan, o
 
     fixtures, wicks = MeshBuilder(), MeshBuilder()
     points = [(side * (CAUSEWAY_WIDTH / 2 - .33), y, float(deck_height(y)))
-              for y in np.arange(44, 454, 7.75) for side in (-1, 1)]
+              for y in np.arange(44, 454, 7.75) if all(abs(y - crossing) > 6.6 for crossing in CROSS_BUSES)
+              for side in (-1, 1)]
     points.extend((x, y + side * 6.0, CAUSEWAY_DECK)
-                  for y in CROSS_BUSES for x in np.arange(-326, 330, 11.6) for side in (-1, 1))
+                  for y in CROSS_BUSES for x in np.arange(-326, 330, 11.6) if abs(x) > CAUSEWAY_WIDTH / 2 + .35
+                  for side in (-1, 1))
     points.extend(outer_torches)
     avenue_torches = []
     for x0, x1, y0, y1 in SLATE_ROUTES:
@@ -839,8 +879,9 @@ class AirborneParticles:
     def __init__(self, layer, templates, display_fire, tower_fire, braziers):
         rng = np.random.default_rng(SEED + 410)
         fields = (
-            (14000, (-19, -24, 0.35), (6, 34, 11.5), (.015, .046)),
-            (7500, (-55, -30, 0.80), (35, 135, 32.0), (.018, .052)),
+            (26000, (-19, -43, 0.35), (7, 40, 11.5), (.004, .012)),
+            (3800, (-55, -30, 0.80), (35, 135, 32.0), (.004, .012)),
+            (4100, (-17, -39, 1.65), (-4, 31, 2.12), (.004, .009)),
             (2500, (-145, 80, 2.00), (55, 320, 68.0), (.020, .056)),
             (800, (-250, 360, 55), (-90, 520, 130), (.022, .060)),
         )
@@ -852,18 +893,21 @@ class AirborneParticles:
         dcount = len(self.dust)
         self.gale_period = rng.uniform(1.15, 2.35, dcount)
         self.gale_phase = rng.random(dcount)
-        self.gale_vel = np.column_stack((
-            rng.uniform(11.5, 19.5, dcount),
-            rng.uniform(3.5, 7.5, dcount),
-            rng.uniform(-5.2, -2.4, dcount),
-        ))
+        self.gale_vel = rng.uniform(13.5, 21.0, dcount)[:, None] * np.array(BLIZZARD_WIND)
+        self.spindrift = slice(fields[0][0] + fields[1][0], sum(field[0] for field in fields[:3]))
+        self.gale_vel[self.spindrift, :2] *= 1.23
+        self.gale_vel[self.spindrift, 2] *= .09
 
         sources = [(display_fire.location, 128, .0105, 2.3), (tower_fire.location, 96, .022, 2.8)]
         sources.extend((flame.location, 48, .051, 5.7) for flame, _ in braziers)
         for i, y in enumerate(np.arange(44, 454, 7.75)[8:20]):
+            if any(abs(y - crossing) <= 6.6 for crossing in CROSS_BUSES):
+                continue
             x = (-1)**i * (CAUSEWAY_WIDTH / 2 - .33)
             sources.append(((x, y, float(deck_height(y)) + .9), 14, .021, 2.6))
         for i, x in enumerate(np.arange(-326, 330, 11.6)[20:34]):
+            if abs(x) <= CAUSEWAY_WIDTH / 2 + .35:
+                continue
             y = CROSS_BUSES[0] + (-1)**i * 6.0
             sources.append(((x, y, CAUSEWAY_DECK + .89), 16, .021, 2.8))
         self.ignition = np.repeat(np.asarray([tuple(p) for p, _, _, _ in sources]),
@@ -879,7 +923,18 @@ class AirborneParticles:
         self.ember_wind = np.column_stack((reach * rng.uniform(.22, .68, ember_count),
                                          reach * rng.uniform(-.38, .12, ember_count),
                                          reach * rng.uniform(.49, 1, ember_count)))
-        self.counts = {"airborne_dust": len(self.dust), "embers": ember_count}
+        self.hearth = slice(0, sources[0][1])
+        count = sources[0][1]
+        self.ember_size[self.hearth] = rng.uniform(.003, .009, count)
+        self.flight[self.hearth] = rng.uniform(7, 17, count)
+        travel = self.flight[self.hearth] / FPS * rng.uniform(9., 17., count)
+        self.ember_wind[self.hearth, :2] = travel[:, None] * BLIZZARD_WIND[:2]
+        self.ember_wind[self.hearth, 2] = rng.uniform(.31, .77, count)
+        courier_count = len(cavalry_messengers(0))
+        self.sparks_per_courier = 7
+        self.spark_phase = rng.random((courier_count, self.sparks_per_courier))
+        self.spark_radius = rng.uniform(.006, .021, self.spark_phase.shape)
+        self.counts = {"airborne_dust": len(self.dust), "embers": ember_count, "courier_sparks": self.spark_phase.size}
         self.count = sum(self.counts.values())
         self.positions = np.empty((self.count, 3), dtype=np.float32)
         self.scales = np.empty_like(self.positions)
@@ -913,7 +968,10 @@ class AirborneParticles:
         for tag, ember, selection in (("Mineral grain", False, invert.outputs[0]),
                                        ("Brazier spark", True, kind.outputs["Attribute"])):
             source = MeshBuilder()
-            oval(source, (0, 0, 0), (1, 1, 1), 0, sides=6, levels=3)
+            source.add([(1, 0, 0), (-.78, .14, 0), (-.18, .84, 0),
+                        (-.12, -.69, 0), (.12, -.08, .75), (.04, .12, -.50)],
+                       [(0, 2, 4), (2, 1, 4), (1, 3, 4), (3, 0, 4),
+                        (2, 0, 5), (1, 2, 5), (3, 1, 5), (0, 3, 5)], 0)
             material = airborne_mote(ember=ember)
             if not ember:
                 self.frost = material.node_tree.nodes["Winter flurries"].outputs[0]
@@ -924,32 +982,55 @@ class AirborneParticles:
             set_input(tree, node.inputs["Selection"], selection)
             set_input(tree, node.inputs["Instance"], _geo_object(tree, asset).outputs["Geometry"])
             set_input(tree, node.inputs["Scale"], scale.outputs["Attribute"])
-            set_input(tree, node.inputs["Rotation"], (0, .28 if ember else 0, 0))
+            set_input(tree, node.inputs["Rotation"], (0, .16, atan2(BLIZZARD_WIND[1], BLIZZARD_WIND[0])))
             tree.links.new(node.outputs["Instances"], combined.inputs[0])
         set_input(tree, output, combined.outputs[0])
         self.object.modifiers.new("Motes and sparks on stable points", "NODES").node_group = tree
 
-    def move(self, frame):
+    def move(self, frame, camera_pos):
         count = len(self.dust)
         t = frame / FPS
         # Continuous wrap-safe diagonal blizzard/gale motion with smooth end-of-cycle fade.
         gale_age = (t / self.gale_period + self.gale_phase) % 1.0
         gale_env = smooth01(gale_age / .08) * (1.0 - smooth01((gale_age - .84) / .14))
         swirl = self.wind * np.sin(frame * np.array((.14, .11, .16)) + self.gust)
+        swirl[self.spindrift, 2] *= .16
         self.positions[:count] = self.dust + (gale_age[:, None] - .5) * self.gale_period[:, None] * self.gale_vel + .45 * swirl
         winter = 1.0 - smooth01((frame - 220.0) / 110.0)
         stretch = 1.0 + 1.85 * winter
-        gale_r = np.maximum(.00002, self.grain * gale_env)
+        gale_r = self.grain * gale_env
+        gale_r[self.spindrift] *= winter
         self.scales[:count] = gale_r[:, None] * (stretch, .62, .62)
         age = (frame / self.flight + self.offset) % 1.
         # The dormant part of each cycle returns the point while the spark has no size.
         rise = smooth01(age / .82) * (1 - smooth01((age - .84) / .13))
         curl = .14 * rise * np.sin(self.tumble + 5 * rise)
-        self.positions[count:] = self.ignition + rise[:, None] * self.ember_wind
-        self.positions[count:, 1] += curl
+        end = count + len(self.ignition)
+        self.positions[count:end] = self.ignition + rise[:, None] * self.ember_wind
+        self.positions[count:end, :2] += curl[:, None] * (-BLIZZARD_WIND[1], BLIZZARD_WIND[0])
+        self.positions[count:end, 2] += .08 * rise * np.sin(self.tumble + 9 * rise)
         envelope = smooth01(age / .085) * (1 - smooth01((age - .59) / .22))
-        radius = np.maximum(.00002, self.ember_size * envelope)
-        self.scales[count:] = radius[:, None] * (1, .78, 2.45)
+        envelope[self.hearth] *= 1 - smooth01((age[self.hearth] - .42) / .27)
+        radius = self.ember_size * envelope
+        self.scales[count:end] = radius[:, None] * (2.65, .56, .71)
+        riders = cavalry_messengers(frame)
+        xy = np.array([(r.x, r.y) for r in riders])
+        velocity = np.array([r.velocity for r in riders])
+        direction = velocity / np.linalg.norm(velocity, axis=1, keepdims=True)
+        lateral = direction[:, ::-1] * (1, -1)
+        elevation = np.array([deck_height(r.y) if r.direction == "main" else CAUSEWAY_DECK for r in riders])
+        age = (frame / 19. + self.spark_phase) % 1.
+        distance = smooth01(age / .84) * (1 - smooth01((age - .86) / .13))
+        trail_xy = (xy + .29 * lateral)[:, None, :] + direction[:, None, :] * (.22 - 8.6 * distance[..., None])
+        trail_xy += (0.65, -.29) * distance[..., None]
+        spark_z = elevation[:, None] + 2.45 + .82 * distance
+        self.positions[end:] = np.dstack((trail_xy, spark_z)).reshape(-1, 3)
+        ember_fade = smooth01(age / .10) * (1 - smooth01((age - .60) / .24))
+        live = np.array([r.visibility for r in riders])[:, None]
+        sparks = (self.spark_radius * ember_fade * live).ravel()
+        self.scales[end:] = sparks[:, None] * (2.30, .58, .68)
+        camera_distance = np.linalg.norm(self.positions - camera_pos, axis=1)
+        self.scales *= smooth01((camera_distance - 1.8) / .64)[:, None]
         mesh = self.object.data
         mesh.vertices.foreach_set("co", self.positions.ravel())
         mesh.attributes["radius_xyz"].data.foreach_set("vector", self.scales.ravel())
@@ -966,7 +1047,7 @@ def courier_puffs(layer, courier_count):
     trails = []
     for courier in range(courier_count):
         puffs = []
-        for i in range(4):
+        for i in range(6):
             puff = add_geometry(layer, f"Courier {courier + 1} / hoof dust {i + 1}", mesh)
             puff.visible_shadow = False
             puff.cycles.use_deform_motion = False
@@ -978,27 +1059,30 @@ def courier_puffs(layer, courier_count):
 
 def move_courier_puffs(trails, frame, camera, gale):
     view = Vector(camera)
-    for i in range(4):
+    for i in range(len(trails[0])):
         for phase in range(3):
-            age = ((frame + i * 7.25 + phase * 4.7) % 29.) / 29.
-            past = cavalry_messengers(frame - age * 29.)
-            ahead = cavalry_messengers(frame - age * 29. + .08)
+            age = ((frame + i * 6.5 + phase * 4.7) % 39.) / 39.
+            past = cavalry_messengers(frame - age * 39.)
             envelope = smooth01(age / .14) * (1 - smooth01((age - .29) / .64))
             for j in range(phase, len(trails), 3):
-                courier, nxt = past[j], ahead[j]
-                dx, dy = nxt.x - courier.x, nxt.y - courier.y
+                courier = past[j]
+                dx, dy = courier.velocity
                 speed = np.hypot(dx, dy)
                 z = deck_height(courier.y) if courier.direction == "main" else CAUSEWAY_DECK
-                x = courier.x - 1.25 * dx / speed + (1.45 + .64 * gale) * age
-                y = courier.y - 1.25 * dy / speed - (.88 + .30 * gale) * age
+                wake = 2.6 if courier.chariot else 1.43
+                x = courier.x - wake * dx / speed + (2.1 + .74 * gale) * age
+                y = courier.y - wake * dy / speed - (1.22 + .29 * gale) * age
                 distance = np.linalg.norm(np.subtract((x, y, z), camera))
                 puff = trails[j][i]
-                center = Vector((x, y, z + .12 + .55 * age**.78))
+                center = Vector((x, y, z + .16 + .98 * age**.73))
                 puff.location = center
                 spin = (-1)**j * (.105 + .24 * age)
                 puff.rotation_quaternion = (view - center).to_track_quat("Z", "Y") @ Quaternion((0, 0, 1), spin)
-                puff.scale = (.73 + (2.16 + .85 * gale) * age, .44 + (1.22 + .63 * gale) * age, 1.)
-                puff.color = (1., 1., 1., envelope * (.78 + .22 * gale) * (1 - smooth01((distance - 185) / 310)))
+                spread = 1.24 if courier.chariot else 1.
+                puff.scale = (spread * (1.18 + (4.25 + 1.14 * gale) * age),
+                              spread * (.55 + (2.05 + .85 * gale) * age), 1.)
+                opacity = envelope * courier.visibility * (.83 + .17 * gale)
+                puff.color = (1., 1., 1., opacity * (1 - smooth01((distance - 185) / 310)))
 
 
 class Production:
@@ -1008,12 +1092,13 @@ class Production:
         self.device = configure_cycles(scene, args.device, args.samples)
         scene.render.resolution_x, scene.render.resolution_y = args.res
         scene.render.resolution_percentage = 100
-        scene.render.fps = FPS
+        self.fps = scene.render.fps = getattr(args, "fps", FPS)
+        self.frame_scale = self.fps / FPS
         scene.render.use_motion_blur = not getattr(args, "no_motion_blur", False)
         scene.render.motion_blur_shutter = SHUTTER
         scene.render.motion_blur_position = "CENTER"
         scene.render.use_lock_interface = True
-        scene.frame_start, scene.frame_end = 0, FRAME_COUNT - 1
+        scene.frame_start, scene.frame_end = 0, FRAME_COUNT * self.fps // FPS - 1
         scene.render.image_settings.file_format = "PNG"
         scene.render.image_settings.color_mode = "RGB"
         scene.render.image_settings.color_depth = "8"
@@ -1026,8 +1111,9 @@ class Production:
         self.signals = float_image("V5.3 stage signals / courts and terraces", ATLAS_SIZE, alpha=True)
         self.floorplan = float_image("V6 1024² die / R clock G relief or pulse B module A ranks",
                                      (VLSI_SIZE, VLSI_SIZE), alpha=True)
-        upload(self.signals, self.circuit.stage_map(args.frames[0]))
-        upload(self.floorplan, self.circuit.update_floorplan(args.frames[0]))
+        first_frame = args.frames[0] / self.frame_scale
+        upload(self.signals, self.circuit.stage_map(first_frame))
+        upload(self.floorplan, self.circuit.update_floorplan(first_frame))
         environment = collection(scene, "01 / Loess, horizon and dust")
         lights = collection(scene, "02 / Sunrise and local lantern fixtures")
         court = collection(scene, "03 / Display Array hero gate")
@@ -1050,16 +1136,18 @@ class Production:
                              for white in (False, True))
         soldier = build_soldier("trooper", armor[1], helmet, templates, "Rank infantry source", signaling=True)
         self.rank_arms = soldier.arms
-        self.rank_flags = [
-            build_flag(f"Rank flag / {name}", templates, (*poles, *fabric))
+        rank_variants = tuple(
+            tuple(build_flag(f"Rank flag / {name} {i + 1:02d}", templates, (*poles, *fabric),
+                             phase=2 * np.pi * i / RANK_WIND_PHASES) for i in range(RANK_WIND_PHASES))
             for name, fabric in zip(("left ink", "right ivory"), rank_fabrics)
-        ]
+        )
+        self.rank_flags = tuple(flag for variants in rank_variants for flag in variants)
         display = display_stations()
         x, y = display[:, :2].T
         self.close_indices = np.flatnonzero(((x > -13) & (-4.5 < y) & (y < 8)) |
                                             ((-16 < x) & (x < -14) & (-2.5 < y) & (y < 2)))
         self.regiment, self.station_phase, self.rank_view, self.court_clock = regiment(
-            formations, self.circuit, soldier, self.rank_flags, display, self.close_indices,
+            formations, self.circuit, soldier, rank_variants, display, self.close_indices,
         )
         self.close_signals = close_soldiers(court, armor, helmet, poles, self.fabrics,
                                            display, self.close_indices, self.station_phase[1])
@@ -1070,7 +1158,7 @@ class Production:
         for flag in (*self.rank_flags, *(flag for _, flags in self.close_signals for flag in flags), self.standard):
             flag.cycles.use_deform_motion = True
             flag.cycles.motion_steps = 1
-        self.display_fire = display_hearth(court, lights, fire)
+        self.display_fire = display_hearth(court, lights, fire, stone[3:6])
         self.snowdrifts = build_display_snowdrifts().to_blender(
             "Display Array / sculpted 3D snowdrifts", court, [snow_drift_material()],
         )
@@ -1092,7 +1180,8 @@ class Production:
         self.die_rise = 0.
         self.braziers = pyramid(platform, lights, stone, structures, fire_mesh, officer)
         self.tower_fire = tower_hearth(platform, lights, fire_mesh, hero_brazier_material())
-        self.cavalry = cavalry(horsemen, templates, lights, armor, helmet, poles, fire, structures)
+        self.cavalry, self.charge_pennants = cavalry(horsemen, templates, lights, armor, helmet, poles,
+                                                    fire, structures, self.frame_scale)
         self.airborne = None
         self.trails = ()
         if args.mode == "final":
@@ -1107,7 +1196,7 @@ class Production:
                       "end_frame_exclusive": strip.frame_final_end}
         for label, frame in (("Display Array", 0), ("Bus swell", 288), ("CPU surge", 576),
                              ("Aerial climax", 864), ("Fade to black", 1116)):
-            scene.timeline_markers.new(label, frame=frame)
+            scene.timeline_markers.new(label, frame=int(frame * self.frame_scale))
         self.fade = self.cloud_drift = None
         self.dust_clocks = ()
         if args.mode == "final":
@@ -1131,7 +1220,7 @@ class Production:
     @property
     def garrison(self):
         """Displayed gate flags for the original framing preflight."""
-        frame = self.scene.frame_current + self.scene.frame_subframe
+        frame = (self.scene.frame_current + self.scene.frame_subframe) / self.frame_scale
         return tuple(pair[int(state >= .5)] for (_, pair), state in zip(self.close_signals, hero_signals(frame)))
 
     def _apply_weather(self, frame):
@@ -1170,8 +1259,9 @@ class Production:
         flags[court] = self.circuit.court_states(frame, addresses)
         return flags
 
-    def set_frame(self, frame):
+    def set_frame(self, output_frame):
         """Prepare frame-locked clocks and textures before sampling the shutter."""
+        frame = output_frame / self.frame_scale
         pose = camera_pose(frame)
         # Hold the same crowd membership at all shutter times so instances keep their motion IDs.
         self.rank_view.default_value = pose.location
@@ -1188,15 +1278,15 @@ class Production:
             upload(self.floorplan, self.circuit.update_floorplan(frame))
         if self.fade is not None:
             self.fade.default_value = picture_fade(frame)
-            update_grain(self.grain, frame)
-        self.scene.frame_set(frame)
+            update_grain(self.grain, output_frame)
+        self.scene.frame_set(output_frame)
         return pose
 
     def _motion_frame(self, scene, _depsgraph=None):
         # Cycles calls frame_change_pre for both edges of the shutter as well as its center.
         if scene != self.scene:
             return
-        frame = scene.frame_current + scene.frame_subframe
+        frame = (scene.frame_current + scene.frame_subframe) / self.frame_scale
         pose = camera_pose(frame)
         camera_matrix, _ = pose.matrices()
         self.camera.matrix_world = Matrix(camera_matrix)
@@ -1206,7 +1296,8 @@ class Production:
         music = float(musical_drive(frame))
         _, yaw, randomness = self.station_phase
         flags = self._flag_states(frame)
-        breeze = np.sin(frame * .096 + randomness)
+        flags = flags**2 / (flags**2 + (1 - flags)**2)
+        breeze = np.sin(frame * .345 + randomness)
         mesh = self.regiment.data
         for (hand, side), arm, raised in zip(SIGNAL_HANDS, self.rank_arms, (1 - flags, flags)):
             angle = signal_arm_angle(raised, side)
@@ -1215,33 +1306,42 @@ class Production:
             write_station_vectors(mesh, f"{hand}_grip", station_offset(grip, yaw))
             write_station_vectors(mesh, f"{hand}_arm_euler", np.column_stack((np.zeros_like(angle), angle, yaw)))
             write_station_vectors(mesh, f"{hand}_flag_euler", np.column_stack((pitch, lean, heading + yaw)))
+            width = SIGNAL_FLAG_SCALE * (.62 + .38 * raised)
+            write_station_vectors(mesh, f"{hand}_flag_scale",
+                                  np.column_stack((width, np.full_like(width, SIGNAL_FLAG_SCALE),
+                                                   np.full_like(width, SIGNAL_FLAG_SCALE))))
         mesh.update()
-        for f in self.rank_flags:
-            f.data.shape_keys.key_blocks["Wind ripple"].value = .48 + .32 * sin(frame * .106)
-        close_states = (*hero_signals(frame), *flags[self.close_indices])
-        close_breeze = (*(sin(frame * .102 + i * .83) for i in range(len(HERO_GATE))),
+        for i, flag in enumerate(self.rank_flags):
+            phase = 2 * np.pi * (i % RANK_WIND_PHASES) / RANK_WIND_PHASES + .83 * (i >= RANK_WIND_PHASES)
+            update_hero_flag(flag, frame, phase, .82, (0., -.58, -.80), (.32, -.85, .10), detail=False)
+        close_states = (*(state**2 / (state**2 + (1 - state)**2) for state in hero_signals(frame)),
+                        *flags[self.close_indices])
+        close_breeze = (*(sin(frame * .345 + i * .83) for i in range(len(HERO_GATE))),
                         *breeze[self.close_indices])
+        gravity, gale = Vector((0., 0., -1.)), Vector(BLIZZARD_WIND)
         for i, ((parts, pair), state, wind) in enumerate(zip(self.close_signals, close_states, close_breeze)):
             body = parts.body
             phase = i * 1.63
             breath = sin(frame * .067 + phase)
-            body.rotation_euler.x = .009 * breath
-            body.rotation_euler.y = .012 * sin(frame * .073 + phase + .88)
+            body.rotation_euler.x = .055 + .032 * sin(.82 * i) + .016 * breath
+            body.rotation_euler.y = .025 * sin(.97 * i + .4) + .013 * sin(frame * .073 + phase + .88)
+            parts.helmet.rotation_euler = (-.035 - .035 * sin(.91 * i), .031 * sin(.77 * i), .049 * sin(1.7 * i))
             body.scale.z = 1 + .0038 * breath
             angles = [signal_arm_angle(raised, side) for (_, side), raised in zip(SIGNAL_HANDS, (1 - state, state))]
             move_hero_arms(parts, angles)
             for (_, side), flag, arm, raised, angle in zip(SIGNAL_HANDS, pair, parts.arms, (1 - state, state), angles):
                 flag.location = signal_grip(arm, angle)
                 flag.rotation_euler = Euler(signal_flag_angles(raised, side, wind))
-                update_hero_flag(flag, frame, .71 * i + .92 * side)
+                local = (body.rotation_euler.to_matrix() @ flag.rotation_euler.to_matrix()).transposed()
+                update_hero_flag(flag, frame, .71 * i + .92 * side, raised, local @ gravity, local @ gale)
         self.standard.rotation_euler = (.065 * sin(frame * .090), .11 + .055 * sin(frame * .075),
                                        np.pi / 2 + .19 * sin(frame * .066 + 1.2))
-        update_hero_flag(self.standard, frame, 2.11)
-        fire, glow = self.display_fire
+        local = self.standard.rotation_euler.to_matrix().transposed()
+        update_hero_flag(self.standard, frame, 2.11, 1., local @ gravity, local @ gale)
+        _, glow, fire_clock = self.display_fire
         flicker = .91 + .18 * sin(frame * .39) + .09 * sin(frame * 1.37 + .64)
-        fire.scale.z = flicker
-        fire.rotation_euler.z = .18 * sin(frame * .29)
-        glow.data.energy = 245 * flicker
+        fire_clock.default_value = frame
+        glow.data.energy = 285 * flicker
         fire, glow = self.tower_fire
         flicker = .90 + .17 * sin(frame * .33 + 1.9) + .08 * sin(frame * .91)
         fire.scale = (.84, .84, .86 * flicker)
@@ -1254,21 +1354,25 @@ class Production:
             lamp.data.energy = 1800 * beat
         for i, flame in enumerate(self.wall_beacons):
             flame.scale.z = 52. * (.88 + .15 * sin(frame * .39 + i * 2.2))
-        riders, ahead = cavalry_messengers(frame), cavalry_messengers(frame + .08)
-        for (root, crew, lamp), rider, nxt in zip(self.cavalry, riders, ahead):
+        for (root, crew, lamp), rider in zip(self.cavalry, cavalry_messengers(frame)):
             elevation = deck_height(rider.y) if rider.direction == "main" else CAUSEWAY_DECK
-            next_z = deck_height(nxt.y) if rider.direction == "main" else CAUSEWAY_DECK
-            advance = np.hypot(nxt.x - rider.x, nxt.y - rider.y)
-            root.rotation_euler = (atan2(next_z - elevation, advance), 0,
-                                   -atan2(nxt.x - rider.x, nxt.y - rider.y))
+            vx, vy = rider.velocity
+            grade = 0.
+            if rider.direction == "main":
+                dy = .80 * vy / np.hypot(vx, vy)
+                grade = (deck_height(rider.y + dy) - deck_height(rider.y - dy)) / 1.60
+            root.rotation_euler = (atan2(grade, 1.), 0, -atan2(vx, vy))
             root.location = (rider.x, rider.y, elevation + .025)
+            root.scale = (rider.visibility,) * 3
             for obj in crew:
-                obj.rotation_euler.x = .037 * sin(rider.phase)
-                obj.location.z = 1.38 + .052 * sin(rider.phase + .34)
+                obj.rotation_euler.x = .22 + .095 * sin(rider.phase + .2)
+                obj.location.z = 1.38 + .099 * sin(rider.phase + .34) + .027 * sin(2 * rider.phase)
             if lamp is not None:
-                lamp.data.energy = 118 + 93 * rider.strength * music
+                lamp.data.energy = rider.visibility * (172 + 135 * rider.strength * music)
+        for i, pennant in enumerate(self.charge_pennants):
+            update_charge_pennant(pennant, frame, .73 * i)
         if self.airborne is not None:
-            self.airborne.move(frame)
+            self.airborne.move(frame, pose.location)
             move_courier_puffs(self.trails, frame, pose.location, weather_weights(frame)[1])
 
 
@@ -1278,10 +1382,10 @@ def main():
     production = Production(args)
     meta = {
         "blender": bpy.app.version_string, "device": production.device, "sky": production.sky,
-        "resolution": args.res, "samples": args.samples, "mode": args.mode, "fps": FPS,
+        "resolution": args.res, "samples": args.samples, "mode": args.mode, "fps": production.fps,
         "agx_look": production.scene.view_settings.look, "frames": [],
     }
-    meta.update({"timeline_frames": FRAME_COUNT, "score": production.music,
+    meta.update({"timeline_frames": production.scene.frame_end + 1, "score": production.music,
                  "persistent_data": production.scene.render.use_persistent_data,
                  "vlsi_instances": production.die_counts,
                  "motion_blur_shutter": SHUTTER if production.scene.render.use_motion_blur else 0.,
@@ -1299,7 +1403,8 @@ def main():
         duration = perf_counter() - start
         camera_matrix, projection = pose.matrices(args.res)
         meta["frames"].append({
-            "frame": frame, "file": filename, "seconds": round(duration, 3),
+            "frame": frame, "authored_frame": frame / production.frame_scale,
+            "file": filename, "seconds": round(duration, 3),
             "location": pose.location, "target": pose.target, "lens_mm": pose.lens,
             "focus_distance_m": production.camera.data.dof.focus_distance,
             "f_stop": production.camera.data.dof.aperture_fstop,

@@ -38,7 +38,7 @@ def load_horse(collection):
     return HorseAsset(horse, animation.action, animation.action_slot, scale, -native[:, 2].min() * scale, np.pi)
 
 
-def copy_horse(asset, layer, name, root, phase=0):
+def copy_horse(asset, layer, name, root, phase=0, frame_scale=1.0):
     """Use the supplied 15-shape gallop animation with a per-courier NLA phase."""
     horse = asset.object.copy()
     horse.data = asset.object.data.copy()
@@ -48,18 +48,67 @@ def copy_horse(asset, layer, name, root, phase=0):
     horse.parent = root
     horse.location = (0.0, 0.0, asset.ground)
     horse.scale = (asset.scale,) * 3
-    horse.rotation_euler.z += asset.direction
+    horse.rotation_mode = "XYZ"
+    horse.rotation_euler.z = asset.direction
     keys = horse.data.shape_keys
     keys.animation_data_clear()
     animation = keys.animation_data_create()
     track = animation.nla_tracks.new()
     strip = track.strips.new("Native gallop cycle", 0, asset.action)
     strip.action_slot = asset.slot
-    strip.scale = 0.58
-    strip.repeat = 60
-    strip.frame_start = -30 + phase
-    strip.frame_end = 1230
+    strip.scale = .30 * frame_scale
+    start = (-30 + phase) * frame_scale
+    cycle = (strip.action_frame_end - strip.action_frame_start) * strip.scale
+    strip.repeat = np.ceil((1230 * frame_scale - start) / cycle)
+    strip.frame_start = start
+    strip.frame_end = start + cycle * strip.repeat
     return horse
+
+
+_PENNANT_U, _PENNANT_V = (a.ravel() for a in np.meshgrid(np.linspace(0, 1, 17), np.linspace(0, 1, 6)))
+
+
+def _pennant_points(frame, phase):
+    u, v = _PENNANT_U, _PENNANT_V
+    whip = u * (.19 * np.sin(10 * u + 1.9 * v - .48 * frame + phase)
+                + .064 * np.sin(24 * u - 3.9 * v - .84 * frame))
+    # Its mast leans astern. The narrowing fly forms a swallowtail.
+    z = 1.47 - .42 * v * (1 - .62 * u) - .11 * u + .053 * u * np.cos(14 * u - .62 * frame + phase)
+    y = -.35 + .14 * v - 1.90 * u + .41 * u**6 * (1 - np.abs(2 * v - 1))
+    return np.column_stack((whip, y, z))
+
+
+def build_charge_pennant(name, layer, palette, phase):
+    mesh = MeshBuilder()
+    mesh.tube((0, .08, .22), (0, -.39, 1.57), .019, 0, seg=7)
+    mesh.tube((0, -.37, 1.52), (0, -.414, 1.67), .027, 1, seg=7)
+    faces, hem = [], []
+    for row in range(5):
+        for col in range(16):
+            a = row * 17 + col
+            face = (a, a + 1, a + 18, a + 17)
+            (hem if row in (0, 4) else faces).append(face)
+    # Keep the animated cloth in one connected sheet for smooth shading.
+    mesh.add(_pennant_points(0, phase), faces + hem, 2)
+    obj = mesh.to_blender(name, layer, palette)
+    for polygon in list(obj.data.polygons)[-len(faces) - len(hem):]:
+        polygon.use_smooth = True
+    for polygon in list(obj.data.polygons)[-len(hem):]:
+        polygon.material_index = 3
+    obj.shape_key_add(name="Rest")
+    obj.shape_key_add(name="Slipstream").value = 1
+    return obj
+
+
+def update_charge_pennant(flag, frame, phase):
+    key = flag.data.shape_keys.key_blocks["Slipstream"]
+    points = np.empty((len(key.data), 3), dtype=np.float32)
+    key.data.foreach_get("co", points.ravel())
+    cloth = _pennant_points(frame, phase)
+    points[-len(cloth):] = cloth
+    key.data.foreach_set("co", points.ravel())
+    flag.data.update()
+    flag.data.shape_keys.update_tag()
 
 
 def build_chariot(material):

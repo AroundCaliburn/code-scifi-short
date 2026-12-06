@@ -16,6 +16,9 @@ DISPLAY_DETAIL_Y = (-17.0, 25.0)
 DISPLAY_DETAIL_ROWS = 7
 DISPLAY_BRAZIER = (-7.50, .65, 1.47)
 DISPLAY_BRAZIER_HEIGHT = 1.16
+DISPLAY_PIERS = (-15.4, -6.3, 6.9, 16.7, 23.9)
+DISPLAY_BOULDERS = ((-7.42, -15.9, .53), (-7.76, -8.5, .35), (-7.18, 5.6, .47),
+                    (-7.67, 13.2, .41), (-7.49, 21.3, .62))
 
 
 @dataclass(frozen=True)
@@ -85,7 +88,7 @@ def _display(mesh):
 def _hewn_block(mesh, rng, center, size, bevel):
     x, y, z = center
     width, depth, height = size
-    jitter = rng.uniform(-1, 1, (8, 2)) * bevel * .24
+    jitter = rng.uniform(-1, 1, (8, 2)) * bevel * .43
     slices = []
     for level, inset in ((-height / 2, bevel), (-height / 2 + bevel, 0),
                          (height / 2 - bevel, 0), (height / 2, bevel)):
@@ -96,13 +99,16 @@ def _hewn_block(mesh, rng, center, size, bevel):
 
 
 def _course_joints(low, high, rng, offset=0.):
-    joints = np.arange(low + 1.08 + offset, high - .66, 1.47)
-    joints += rng.uniform(-.22, .22, len(joints))
-    return np.r_[low, joints, high]
+    joints = [low]
+    edge = low + .91 + offset
+    while edge < high - .76:
+        joints.append(edge)
+        edge += rng.uniform(1.05, 3.1)
+    return (*joints, high)
 
 
 def build_display_foreground():
-    """Two staggered stone courses and coping at every close terrace riser."""
+    """Battered piers, uneven ashlar, an imperial colonnade and a snowbound parapet."""
     rng = np.random.default_rng(472)
     mesh = MeshBuilder()
     low, high = DISPLAY_DETAIL_Y
@@ -122,6 +128,12 @@ def build_display_foreground():
                 ledge = .035 if course == 2 else 0.
                 _hewn_block(mesh, rng, (cx + ledge, (a + b) / 2, floor + (bottom + top) / 2),
                             (thickness, b - a - .027, top - bottom), depth)
+        for y in DISPLAY_PIERS:
+            shaft = edge + .36
+            rings(mesh, [section(shaft + dx, y, floor + z, w, d, .12) for dx, z, w, d in
+                         ((.12, -.21, 1.56, 2.08), (.07, .13, 1.42, 1.93),
+                          (-.11, .96, 1.13, 1.69), (-.18, DISPLAY_RISE + .17, 1.17, 1.74))], 0)
+            _hewn_block(mesh, rng, (shaft - .08, y, crest + .08), (1.44, 1.94, .23), .075)
     for i, x in enumerate((-10.98, -9.44, -7.9)):
         joints = _course_joints(low, high, rng, i * .26)
         for a, b in zip(joints[:-1], joints[1:]):
@@ -133,6 +145,33 @@ def build_display_foreground():
         _hewn_block(mesh, rng, (x, y + (j - 1) * 1.18, 1.22), (.94, 1.155, .36), .039)
     for j in (-1, 1):
         _hewn_block(mesh, rng, (x, y + j * .90, top - .067), (1.06, 1.77, .134), .04)
+    for low, high in ((-17.0, -1.46), (2.76, 25.0)):
+        joints = _course_joints(low, high, rng, .42)
+        for a, b in zip(joints[:-1], joints[1:]):
+            center = (a + b) * .5
+            _hewn_block(mesh, rng, (-6.92, center, 1.27), (.76, b - a - .024, .44), .068)
+            _hewn_block(mesh, rng, (-6.92, center, 1.52), (.94, b - a - .018, .18), .046)
+        for y in np.arange(low + .72, high - .35, 2.34):
+            _hewn_block(mesh, rng, (-6.92, y, 1.69), (.88, 1.02, .30), .07)
+    for x, y, scale in DISPLAY_BOULDERS:
+        angle = rng.uniform(-pi, pi)
+        transform = T(x, y, 1.06) @ R("z", angle)
+        layers = np.asarray([section(dx, dy, z, w, d, .14) for dx, dy, z, w, d in
+                             ((0, 0, -.18, .96, .85), (.02, -.04, .32, 1.63, 1.13),
+                              (-.12, .04, .93, 1.04, .71), (.11, -.04, 1.10, .56, .38))]) * scale
+        rings(mesh, layers @ transform[:3, :3].T + transform[:3, 3], 0)
+    for x, y, height in ((-8.73, -13.3, 4.85), (-9.26, 12.5, 4.73), (-10.12, 22.5, 4.47)):
+        _hewn_block(mesh, rng, (x, y, 1.19), (1.09, 1.02, .31), .072)
+        _hewn_block(mesh, rng, (x, y, 1.37), (.83, .85, .20), .059)
+        mesh.tube((x, y, 1.39), (x, y, height + .18), .13, 2, seg=10)
+        mesh.cylinder(.19, .24, T(x, y, height + .16), 3, seg=10)
+        mesh.cylinder(.114, .21, T(x, y, height + .35), 3, seg=10)
+        _beam(mesh, (x, y - 1.32, height), (x, y + 1.32, height), .13, .17, 2)
+        for sign in (-1, 1):
+            _beam(mesh, (x, y, height - .52), (x, y + sign * .88, height), .088, .11, 2)
+            oval(mesh, (x, y + sign * 1.31, height), (.107, .112, .096), 3, sides=9, levels=3)
+        cloth(mesh, 1.86, 2.3, (0, 0, 0), 4, sag=.24, columns=13, rows=16, vertical=False,
+              transform=T(x - .06, y - .93, height - .09) @ R("z", pi / 2))
     return mesh
 
 
@@ -197,6 +236,10 @@ def build_display_snowdrifts():
     lip_roll = np.clip((-7.08 - xx) / 0.28, 0.0, 1.0)
     lip_roll = lip_roll * lip_roll * (3.0 - 2.0 * lip_roll)
     depth = (0.12 + 0.14 * drift + riser_bank) * (0.28 + 0.72 * lip_roll)
+    for x, y, size in DISPLAY_BOULDERS:
+        depth += .29 * size * np.exp(-((xx - x + .36) / .57)**2 - ((yy - y - .43) / .79)**2)
+    for y in DISPLAY_PIERS:
+        depth += .14 * np.exp(-((xx + 10.61) / .83)**2 - ((yy - y - .49) / 1.25)**2)
     # Warm heat-melt halo right around the blazing bronze cauldron so snow recedes organically near the fire.
     dist_fire = np.hypot(xx - bx, yy - by)
     melt = np.clip((dist_fire - 0.72) / 0.75, 0.0, 1.0)
@@ -216,6 +259,8 @@ def build_display_snowdrifts():
         front_roll = np.clip((edge + 0.09 - sxx) / 0.22, 0.0, 1.0)
         front_roll = front_roll * front_roll * (3.0 - 2.0 * front_roll)
         sdepth = (0.09 + 0.13 * sdrift + back_bank) * (0.22 + 0.78 * front_roll)
+        for y in DISPLAY_PIERS:
+            sdepth += .13 * np.exp(-((sxx - edge + .38) / .59)**2 - ((syy - y - .41) / 1.18)**2)
         z_step = crest - 0.015 + sdepth - 0.065 * (1.0 - front_roll)
         _add_snow_sheet(mesh, sxs, sys, z_step)
 
@@ -235,9 +280,9 @@ def build_display_snowdrifts():
 
 
 def build_display_hearth():
-    """Ash, separate hot coals and tapered tongues seated inside the bronze bowl."""
+    """Ash and individual hot coals seated inside the bronze bowl."""
     rng = np.random.default_rng(391)
-    fuel, flames = MeshBuilder(), MeshBuilder()
+    fuel = MeshBuilder()
     fuel.cylinder(.334, .026, T(0, 0, .948), 0, seg=24)
     for j in range(57):
         angle, r = rng.uniform(0, 2 * pi), .305 * np.sqrt(rng.random())
@@ -248,16 +293,7 @@ def build_display_hearth():
         if j % 3 != 0:
             oval(fuel, (x + .012, y - .008, z + .64 * radii[2]),
                  radii * (.58, .58, .61), 1 + int(j % 7 == 0), sides=6, levels=3)
-    for j in range(7):
-        angle = j * 2.39996
-        radius = .03 + .016 * j
-        x, y = radius * np.cos(angle), radius * np.sin(angle)
-        height = rng.uniform(.13, .35)
-        width = rng.uniform(.046, .079)
-        levels = [(0, .68), (.22, 1), (.47, .69), (.76, .38), (1, .024)]
-        rings(flames, [section(x + .058 * t**1.9, y - .049 * t**2, t * height, width * w, width * w, .18 * width * w)
-                       for t, w in levels], int(j % 3 == 0))
-    return fuel, flames
+    return fuel
 
 
 def _arena(mesh):
@@ -340,13 +376,20 @@ def _bridges(mesh):
     for a, b in zip(ys, ys[1:]):
         za, zb = float(deck_height(a)), float(deck_height(b))
         _beam(mesh, (0, a, za - 0.38), (0, b, zb - 0.38), CAUSEWAY_WIDTH, 0.76, WOOD)
+    # Keep both decks level and leave the four entries to each crossing open to traffic.
+    crossing_edges = [edge for y in CROSS_BUSES for edge in (y - 6.6, y + 6.6)]
+    rail_spans = ((ys[0], ys[1]), *zip([ys[1], *crossing_edges[1::2]],
+                                     [*crossing_edges[::2], ys[2]]), (ys[2], ys[3]))
+    for a, b in rail_spans:
+        za, zb = float(deck_height(a)), float(deck_height(b))
         for side in (-1, 1):
             _beam(mesh, (side * (half - .31), a, za + 0.74), (side * (half - .31), b, zb + .74), .22, .27, BRONZE)
     for y in np.arange(35, 460, 2.45):
         z = float(deck_height(y))
-        for side in (-1, 1):
-            x = side * (half - .31)
-            mesh.box((0.20, 0.20, 0.89), T(x, y, z + 0.38), mat_id=WOOD)
+        if all(abs(y - crossing) > 6.6 for crossing in CROSS_BUSES):
+            for side in (-1, 1):
+                x = side * (half - .31)
+                mesh.box((0.20, 0.20, 0.89), T(x, y, z + 0.38), mat_id=WOOD)
         mesh.box((CAUSEWAY_WIDTH, 0.065, .035), T(0, y, z + 0.024), mat_id=SLAB)
     for y in np.arange(72, 429, 22):
         for x in (-4.8, 4.8):
@@ -359,7 +402,7 @@ def _bridges(mesh):
     for side in (-1, 1):
         x = side * 6.85
         for y in np.arange(79, 425, 9.25):
-            if any(abs(y - crossing) < 8.1 for crossing in CROSS_BUSES):
+            if any(abs(y - crossing) < 11.1 for crossing in CROSS_BUSES):
                 continue
             bevel_box(mesh, (.56, 8.9, .64), (x, y, CAUSEWAY_DECK + .27), .08, STONE)
             for offset in (-2.9, 0., 2.9):
@@ -367,9 +410,11 @@ def _bridges(mesh):
     for y in CROSS_BUSES:
         bevel_box(mesh, (670, 12.6, 0.85), (0, y, CAUSEWAY_DECK - .425), .18, WOOD)
         for side in (-1, 1):
-            mesh.box((670, .21, .24), T(0, y + side * 6.05, CAUSEWAY_DECK + .75), mat_id=BRONZE)
+            for a, b in ((-335, -half - .35), (half + .35, 335)):
+                mesh.box((b - a, .21, .24), T((a + b) / 2, y + side * 6.05, CAUSEWAY_DECK + .75), mat_id=BRONZE)
             for x in np.arange(-332, 333, 4.4):
-                mesh.box((.21, .21, .92), T(x, y + side * 6.05, CAUSEWAY_DECK + .39), mat_id=WOOD)
+                if abs(x) > half + .35:
+                    mesh.box((.21, .21, .92), T(x, y + side * 6.05, CAUSEWAY_DECK + .39), mat_id=WOOD)
         for x in np.arange(-320, 325, 20):
             bevel_box(mesh, (2.1, 3.1, CAUSEWAY_DECK), (x, y, CAUSEWAY_DECK / 2), .22, STONE)
             for side in (-1, 1):
@@ -410,6 +455,26 @@ def _cpu_pyramid(mesh):
             if row % 5 == 1:
                 for v in np.arange(-radius + 3.6, radius - 2.0, 4.2):
                     mesh.box((.64, .068, .42), transform @ T(v, -radius - .014, low + .85), mat_id=EDGE)
+            if row in (6, 17, 28):
+                for sign in (-1, 1):
+                    inner, outer = 7.6, radius - 1.5
+                    bevel_box(mesh, (outer - inner, .71, .63),
+                              (sign * (outer + inner) / 2, -radius - .18, top + .05), .14, STONE, transform)
+                    for v in np.arange(inner + 1.1, outer - .44, 4.6):
+                        bevel_box(mesh, (2.15, .91, .72), (sign * v, -radius - .24, top + .64), .14, EDGE, transform)
+    for side in range(4):
+        transform = T(cx, cy, 0) @ R("z", side * pi / 2)
+        def world(x, y, z):
+            return (transform @ (x, y, z, 1.))[:3]
+        for offset, width in ((-4.45, 2.10), (4.45, 2.10), (-39, 1.52), (39, 1.52), (-75, 1.42), (75, 1.42)):
+            rows = min(PYRAMID_ROWS, int((PYRAMID_HALF - abs(offset) - 1.6) / PYRAMID_TREAD))
+            start = world(offset, -PYRAMID_HALF - 1.30, -.12)
+            end = world(offset, -PYRAMID_HALF + rows * PYRAMID_TREAD - .63, rows * PYRAMID_RISE + .42)
+            _beam(mesh, start, end, width, 2.26 if width > 2 else 1.80, STONE)
+            for row in range(2, rows, 5):
+                y = -PYRAMID_HALF + row * PYRAMID_TREAD
+                z = row * PYRAMID_RISE + .66
+                bevel_box(mesh, (width + .23, 1.41, .51), (offset, y, z), .12, EDGE, transform)
     top = PYRAMID_TOP
     w = 2 * PYRAMID_INNER_HALF + 1.7
     bevel_box(mesh, (w, w, .78), (cx, cy, top + .21), .18, SLAB)

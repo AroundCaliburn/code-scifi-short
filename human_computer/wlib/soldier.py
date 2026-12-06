@@ -11,11 +11,16 @@ SOLDIER_HEIGHT = 1.78
 FLAG_TOP = 1.14
 FLAG_WIDTH, FLAG_HEIGHT = 1.02, .64
 HERO_FLAG_COLS, HERO_FLAG_ROWS = 32, 20
+RANK_FLAG_COLS, RANK_FLAG_ROWS = 14, 6
+RANK_WIND_PHASES = 6
 SIGNAL_FLAG_SCALE = .86
 SIGNAL_HANDS = (("left", 1), ("right", -1))
 HERO_FLAG_UV = tuple(axis.ravel() for axis in np.meshgrid(
     np.r_[0., np.linspace(.022, .978, HERO_FLAG_COLS - 1), 1.],
     np.r_[0., np.linspace(.034, .966, HERO_FLAG_ROWS - 1), 1.],
+))
+RANK_FLAG_UV = tuple(axis.ravel() for axis in np.meshgrid(
+    np.linspace(0, 1, RANK_FLAG_COLS + 1), np.linspace(0, 1, RANK_FLAG_ROWS + 1),
 ))
 
 
@@ -141,37 +146,34 @@ def _headgear(style, head):
     return mesh.transformed(transform)
 
 
-def _cloth_patch(u, v, phase):
-    """Flag in local X/Z, with its hoist pinned to the pole at X=0."""
-    sag = .12 * u**1.72
-    crease = u * (.087 * np.sin(9.7 * u - 3.2 * v + phase)
-                  + .024 * np.sin(17.4 * u + 5.7 * v - phase * .53))
-    curling = .032 * u * np.sin(5.0 * u - 3.6 * v + phase)
-    return np.column_stack((.025 + FLAG_WIDTH * u - .058 * u**2 * v,
-                            crease, FLAG_TOP - FLAG_HEIGHT * v - sag + curling))
-
-
-def _hero_cloth_patch(frame, phase):
-    u, v = HERO_FLAG_UV
-    gust = .88 + .23 * np.sin(frame * .049 + phase)
-    sail = u**.85 * gust * (
-        .135 * np.sin(9.0 * u - 2.9 * v - frame * .101 + phase)
-        + .037 * np.sin(18.6 * u + 4.8 * v - frame * .169 - .70 * phase)
-        + .013 * np.sin(31 * u - 6.5 * v - frame * .222 + .43 * phase))
-    curl = .026 * u * np.sin(6.5 * u - 4.1 * v - frame * .092 + phase)
+def _cloth_patch(u, v, frame, phase, raised, down, downwind):
+    """A pinned hoist and a sail that folds toward gravity as the pole lowers."""
+    spread = u**1.30
+    slack = 1. - raised
+    gust = .89 + .18 * np.sin(frame * .164 + phase)
+    sail = u**1.07 * gust * (
+        (.265 - .045 * slack) * np.sin(9.0 * u - 2.9 * v - frame * .38 + phase)
+        + .059 * np.sin(18.6 * u + 4.8 * v - frame * .64 - .70 * phase)
+        + .024 * u**2 * np.sin(31 * u - 6.5 * v - frame * .92 + .43 * phase))
+    curl = .064 * spread * np.sin(6.5 * u - 4.1 * v - frame * .37 + phase)
     hem = (np.maximum(np.abs(2 * u - 1), np.abs(2 * v - 1)) > .96) * .0015 * u
-    return np.column_stack((.025 + FLAG_WIDTH * u - .067 * u**2 * v,
-                            sail + hem, FLAG_TOP - FLAG_HEIGHT * v - .115 * u**1.72 + curl))
+    cloth = np.column_stack((.025 + FLAG_WIDTH * u - (.067 * v + .52 * slack) * spread,
+                             sail + hem, FLAG_TOP - FLAG_HEIGHT * v + curl))
+    cloth += spread[:, None] * ((.12 + .68 * slack) * np.asarray(down)
+                                 + (.15 + .19 * slack) * np.asarray(downwind))
+    return cloth
 
 
-def update_hero_flag(flag, frame, phase):
-    """Resolve traveling waves directly at the requested frame with a fixed hoist."""
+def update_hero_flag(flag, frame, phase, raised=1., down=(0., 0., -1.), downwind=(.45, -.85, 0.), *, detail=True):
+    """Resolve the flag at each shutter sample, including the lowered staff pose."""
     wind = flag.data.shape_keys.key_blocks["Wind ripple"]
-    patch = _hero_cloth_patch(frame, phase)
+    uv = HERO_FLAG_UV if detail else RANK_FLAG_UV
+    patch = _cloth_patch(*uv, frame, phase, raised, down, downwind)
     values = np.empty((len(wind.data), 3), dtype=np.float32)
     wind.data.foreach_get("co", values.ravel())
     values[-len(patch):] = patch
     wind.data.foreach_set("co", values.ravel())
+    flag.data.update()
     flag.data.shape_keys.update_tag()
 
 
@@ -190,13 +192,11 @@ def build_flag(name, collection, palette, *, detail=False, phase=0.0):
             mesh.tube((.018, -.014, z + .008), (.047, -.005, z - .017), .0043, 4, seg=7)
         rows, cols = HERO_FLAG_ROWS, HERO_FLAG_COLS
         u, v = HERO_FLAG_UV
-        patch = _hero_cloth_patch(0, phase)
     else:
         mesh.tube((0, 0, FLAG_TOP + .035), (0, 0, FLAG_TOP + .145), .032, 1, seg=5)
-        rows, cols = 3, 8
-        u, v = (grid.ravel() for grid in np.meshgrid(np.linspace(0, 1, cols + 1),
-                                                    np.linspace(0, 1, rows + 1)))
-        patch = _cloth_patch(u, v, phase)
+        rows, cols = RANK_FLAG_ROWS, RANK_FLAG_COLS
+        u, v = RANK_FLAG_UV
+    patch = _cloth_patch(u, v, 0., phase, 1., (0., 0., -1.), (.45, -.85, 0.))
     count = cols + 1
     starts = [row * count + col for row in range(rows) for col in range(cols)]
     faces = [(a, a + 1, a + count + 1, a + count) for a in starts]
@@ -215,12 +215,7 @@ def build_flag(name, collection, palette, *, detail=False, phase=0.0):
             index = data.loops[loop].vertex_index - first_vertex
             uv.uv[loop].vector = (u[index], 1 - v[index])
     obj.shape_key_add(name="Rest")
-    gust = obj.shape_key_add(name="Wind ripple")
-    if detail:
-        gust.value = 1.0
-    else:
-        for i, xyz in enumerate(_cloth_patch(u, v, phase + np.pi * .71)):
-            gust.data[first_vertex + i].co = xyz
+    obj.shape_key_add(name="Wind ripple").value = 1.0
     return obj
 
 
