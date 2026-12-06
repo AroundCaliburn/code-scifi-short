@@ -61,18 +61,20 @@ def parse_args():
     parser.add_argument("--start", type=int)
     parser.add_argument("--end", type=int)
     parser.add_argument("--samples", type=int, default=32)
-    parser.add_argument("--fps", type=int, choices=(FPS, 60), default=FPS)
+    parser.add_argument("--noise-threshold", type=float, default=0.032,
+                        help="Cycles adaptive sampling noise threshold (0 disables adaptive sampling).")
+    parser.add_argument("--fps", type=int, choices=(FPS, 30, 60), default=FPS)
     parser.add_argument("--res", default=f"{RESOLUTION[0]}x{RESOLUTION[1]}")
     parser.add_argument("--mode", choices=("final", "clay", "wireframe"), default="final")
-    parser.add_argument("--device", choices=("auto", "METAL", "CPU"), default="auto")
+    parser.add_argument("--device", choices=("auto", "OPTIX", "CUDA", "HIP", "METAL", "CPU"), default="auto")
     parser.add_argument("--sky", choices=("auto", "glsl", "numpy"), default="auto")
     parser.add_argument("--no-motion-blur", action="store_true", help="Evaluate the center frame only.")
     parser.add_argument("--out-dir", type=Path, default=PROJECT / "renders/anchors/v12")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     try:
         size = tuple(map(int, args.res.lower().split("x")))
-        if len(size) != 2 or min(size) <= 0 or args.samples <= 0:
-            raise ValueError("Resolution must be WIDTHxHEIGHT and samples must be positive.")
+        if len(size) != 2 or min(size) <= 0 or args.samples <= 0 or args.noise_threshold < 0:
+            raise ValueError("Resolution must be WIDTHxHEIGHT, samples positive, noise-threshold >= 0.")
         if (args.start is None) != (args.end is None) or (args.frames and args.start is not None):
             raise ValueError("Use --frames or specify both --start and --end.")
         if args.frames is not None:
@@ -91,34 +93,38 @@ def parse_args():
     return args
 
 
-def configure_cycles(scene, choice, samples):
+def configure_cycles(scene, choice, samples, noise_threshold=0.032):
     scene.render.engine = "CYCLES"
     config = scene.cycles
     config.device = "CPU"
     label = "CPU"
     if choice != "CPU":
         prefs = bpy.context.preferences.addons["cycles"].preferences
-        try:
-            prefs.compute_device_type = "METAL"
-            prefs.refresh_devices()
-            devices = [device for device in prefs.devices if device.type == "METAL"]
-            if devices:
-                for device in prefs.devices:
-                    device.use = device.type == "METAL"
-                config.device = "GPU"
-                label = "METAL / " + ", ".join(device.name for device in devices)
-            elif choice == "METAL":
-                raise RuntimeError("No Cycles Metal device was found.")
-            else:
-                print("Metal device unavailable. Rendering on CPU.", flush=True)
-        except (RuntimeError, TypeError, ValueError) as exc:
-            if choice == "METAL":
-                raise
-            print(f"Metal unavailable ({exc}). Rendering on CPU.", flush=True)
+        backends = ("OPTIX", "CUDA", "HIP", "METAL") if choice == "auto" else (choice,)
+        last_error = None
+        for backend in backends:
+            try:
+                prefs.compute_device_type = backend
+                prefs.refresh_devices()
+                devices = [device for device in prefs.devices if device.type == backend]
+                if devices:
+                    for device in prefs.devices:
+                        device.use = device.type == backend
+                    config.device = "GPU"
+                    label = f"{backend} / " + ", ".join(device.name for device in devices)
+                    break
+            except (RuntimeError, TypeError, ValueError) as exc:
+                last_error = exc
+        if config.device != "GPU":
+            if choice != "auto":
+                detail = f" ({last_error})" if last_error else ""
+                raise RuntimeError(f"No Cycles {choice} device was found{detail}.")
+            print("No GPU backend (OPTIX/CUDA/HIP/METAL) available. Rendering on CPU.", flush=True)
     config.samples = samples
     config.seed = SEED
-    config.use_adaptive_sampling = True
-    config.adaptive_threshold = 0.032
+    config.use_adaptive_sampling = noise_threshold > 0
+    if noise_threshold > 0:
+        config.adaptive_threshold = noise_threshold
     config.use_denoising = True
     config.denoiser = "OPENIMAGEDENOISE"
     config.denoising_use_gpu = config.device == "GPU"
@@ -133,7 +139,8 @@ def configure_cycles(scene, choice, samples):
     config.sample_clamp_direct = 10.0
     config.sample_clamp_indirect = 6.0
     scene.render.use_persistent_data = True
-    print(f"Cycles device: {label}. OIDN enabled, {samples} samples.", flush=True)
+    adapt = f"adaptive={noise_threshold}" if noise_threshold > 0 else "adaptive=off"
+    print(f"Cycles device: {label}. OIDN enabled, {samples} samples ({adapt}).", flush=True)
     return label
 
 
@@ -1089,7 +1096,7 @@ class Production:
     def __init__(self, args):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         self.scene = scene = bpy.context.scene
-        self.device = configure_cycles(scene, args.device, args.samples)
+        self.device = configure_cycles(scene, args.device, args.samples, args.noise_threshold)
         scene.render.resolution_x, scene.render.resolution_y = args.res
         scene.render.resolution_percentage = 100
         self.fps = scene.render.fps = getattr(args, "fps", FPS)
@@ -1382,7 +1389,8 @@ def main():
     production = Production(args)
     meta = {
         "blender": bpy.app.version_string, "device": production.device, "sky": production.sky,
-        "resolution": args.res, "samples": args.samples, "mode": args.mode, "fps": production.fps,
+        "resolution": args.res, "samples": args.samples, "noise_threshold": args.noise_threshold,
+        "mode": args.mode, "fps": production.fps,
         "agx_look": production.scene.view_settings.look, "frames": [],
     }
     meta.update({"timeline_frames": production.scene.frame_end + 1, "score": production.music,
