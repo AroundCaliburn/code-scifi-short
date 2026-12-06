@@ -966,7 +966,7 @@ def hoof_dust():
     set_input(tree, scatter.inputs[2], translucency.outputs[0])
     clear = tree.nodes.new("ShaderNodeBsdfTransparent")
     veil = tree.nodes.new("ShaderNodeMixShader")
-    set_input(tree, veil.inputs[0], math(tree, "MULTIPLY", density, .60))
+    set_input(tree, veil.inputs[0], math(tree, "MULTIPLY", density, .38))
     set_input(tree, veil.inputs[1], clear.outputs[0])
     set_input(tree, veil.inputs[2], scatter.outputs[0])
     set_input(tree, tree.nodes.get("Material Output").inputs["Surface"], veil.outputs[0])

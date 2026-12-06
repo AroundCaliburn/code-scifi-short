@@ -1061,27 +1061,27 @@ def move_courier_puffs(trails, frame, camera, gale):
     view = Vector(camera)
     for i in range(len(trails[0])):
         for phase in range(3):
-            age = ((frame + i * 6.5 + phase * 4.7) % 39.) / 39.
-            past = cavalry_messengers(frame - age * 39.)
-            envelope = smooth01(age / .14) * (1 - smooth01((age - .29) / .64))
+            age = ((frame + i * 3.0 + phase * 2.2) % 18.) / 18.
+            past = cavalry_messengers(frame - age * 18.)
+            envelope = smooth01(age / .16) * (1 - smooth01((age - .26) / .68))
             for j in range(phase, len(trails), 3):
                 courier = past[j]
                 dx, dy = courier.velocity
                 speed = np.hypot(dx, dy)
                 z = deck_height(courier.y) if courier.direction == "main" else CAUSEWAY_DECK
-                wake = 2.6 if courier.chariot else 1.43
-                x = courier.x - wake * dx / speed + (2.1 + .74 * gale) * age
-                y = courier.y - wake * dy / speed - (1.22 + .29 * gale) * age
+                wake = 2.4 if courier.chariot else 1.25
+                x = courier.x - wake * dx / speed + (1.15 + .42 * gale) * age
+                y = courier.y - wake * dy / speed - (.65 + .18 * gale) * age
                 distance = np.linalg.norm(np.subtract((x, y, z), camera))
                 puff = trails[j][i]
-                center = Vector((x, y, z + .16 + .98 * age**.73))
+                center = Vector((x, y, z + .08 + .32 * age**.73))
                 puff.location = center
-                spin = (-1)**j * (.105 + .24 * age)
+                spin = (-1)**j * (.105 + .20 * age)
                 puff.rotation_quaternion = (view - center).to_track_quat("Z", "Y") @ Quaternion((0, 0, 1), spin)
-                spread = 1.24 if courier.chariot else 1.
-                puff.scale = (spread * (1.18 + (4.25 + 1.14 * gale) * age),
-                              spread * (.55 + (2.05 + .85 * gale) * age), 1.)
-                opacity = envelope * courier.visibility * (.83 + .17 * gale)
+                spread = 1.15 if courier.chariot else .92
+                puff.scale = (spread * (.52 + (1.15 + .35 * gale) * age),
+                              spread * (.26 + (.55 + .22 * gale) * age), 1.)
+                opacity = envelope * courier.visibility * (.28 + .14 * gale)
                 puff.color = (1., 1., 1., opacity * (1 - smooth01((distance - 185) / 310)))
 
 
