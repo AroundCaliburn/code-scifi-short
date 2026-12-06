@@ -1,7 +1,7 @@
 """Build and render the 48-second Human Computer shot in Blender 5.3."""
 import argparse
 import json
-from math import atan2, cos, radians, sin
+from math import atan2, cos, exp, radians, sin
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -25,7 +25,7 @@ from shaders.atmosphere import (  # noqa: E402
 from shaders.materials import (  # noqa: E402
     airborne_mote, asset_material, cauldron_volume, cloud_gobo, die_plinth_material, die_slate_material,
     display_stone, drifting_dust,
-    flag_cloth, ground_material, hero_brazier_material, hoof_dust, image_file, math, remap, ridge_material,
+    flag_cloth, ground_material, hero_brazier_material, hoof_dust, image_file, math, rain_water, remap, ridge_material,
     set_input, snow_drift_material, solid, spine_paving, stone_material, wire_material,
 )
 from sim.circuit_sim import (  # noqa: E402
@@ -69,7 +69,7 @@ def parse_args():
     parser.add_argument("--device", choices=("auto", "OPTIX", "CUDA", "HIP", "METAL", "CPU"), default="auto")
     parser.add_argument("--sky", choices=("auto", "glsl", "numpy"), default="auto")
     parser.add_argument("--no-motion-blur", action="store_true", help="Evaluate the center frame only.")
-    parser.add_argument("--out-dir", type=Path, default=PROJECT / "renders/anchors/v12")
+    parser.add_argument("--out-dir", type=Path, default=PROJECT / "renders/anchors/v13")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     try:
         size = tuple(map(int, args.res.lower().split("x")))
@@ -203,7 +203,7 @@ def world_setup(scene, args):
     sweep.inputs["Axis"].default_value = (0, 0, 1)
     set_input(tree, sweep.inputs["Vector"], direction)
     skies = []
-    for season, pixels in zip(("Steel-charcoal twilight", "Ochre gale", "Crimson storm break", "Triple-sun apocalypse"),
+    for season, pixels in zip(("Steel-charcoal twilight", "Ochre gale", "Charcoal monsoon", "Triple-sun apocalypse"),
                               weather_skies(plate)):
         sky_environment = tree.nodes.new("ShaderNodeTexEnvironment")
         sky_environment.image = float_image(season, size)
@@ -227,7 +227,8 @@ def world_setup(scene, args):
         set_input(tree, socket, value)
     set_input(tree, tree.nodes.get("World Output").inputs[0], select.outputs[0])
     return (f"Poly Haven atmospheric texture + {backend} fill, procedural solar plates",
-            ambient.inputs["Strength"], tint.inputs[2], transitions, sweep.inputs["Angle"])
+            ambient.inputs["Strength"], tint.inputs[2], transitions, sweep.inputs["Angle"],
+            sky_background.inputs["Strength"])
 
 
 def light(layer, name, kind, color, energy, location, radius=0.25):
@@ -360,7 +361,7 @@ def asset_palettes(signal):
         stone_material("Dark flaked ramparts", (.087, .066, .049)),
         stone_material("Weathered joint and edge stone", (.109, .085, .063)),
         stone_material("Traffic-worn slate", (.114, .086, .059)),
-        solid("High bus timber", (.104, .069, .042), 0, .87, 6.5), metal, fabrics,
+        solid("High bus timber", (.104, .069, .042), 0, .87, 6.5, rain=True), metal, fabrics,
         stone_material("Sunken formations / slate", (.093, .068, .046), signal, "pit"),
         stone_material("CPU treads / umber sandstone", (.093, .068, .051), signal, "terrace"),
     ]
@@ -880,6 +881,76 @@ def smooth01(value):
     return t * t * (3. - 2. * t)
 
 
+class RainStreaks:
+    """Camera-volume rain whose positions follow wind and gravity in world space."""
+
+    count = 16000
+    half_extent = np.array((45., 45., 26.))
+    velocity = np.array((-6.5, -2.5, -28.))
+
+    def __init__(self, layer, templates):
+        rng = np.random.default_rng(SEED + 729)
+        self.start = rng.uniform(-self.half_extent, self.half_extent, (self.count, 3))
+        radii = rng.uniform(.004, .008, self.count)
+        self.sizes = np.column_stack((radii, radii, rng.uniform(.38, .72, self.count)))
+        self.positions = np.zeros((self.count, 3), dtype=np.float32)
+        self.scales = np.zeros_like(self.positions)
+        self.active = False
+
+        # A tapered streak has an unbroken silhouette at different angles to the fall.
+        builder = MeshBuilder()
+        builder.add([(0, 0, -.5), (1, 0, .22), (-.5, .866, .22), (-.5, -.866, .22), (0, 0, .5)],
+                    [(0, 2, 1), (0, 3, 2), (0, 1, 3), (1, 2, 4), (2, 3, 4), (3, 1, 4)])
+        drop = builder.to_blender("Rain streak prototype", templates, [rain_water()])
+        drop.location.z = -14_000
+        mesh = bpy.data.meshes.new("Monsoon drop IDs")
+        mesh.vertices.add(self.count)
+        mesh.attributes.new("rain_scale", "FLOAT_VECTOR", "POINT")
+        mesh.attributes.new("id", "INT", "POINT").data.foreach_set("value", np.arange(self.count, dtype=np.int32))
+        self.object = add_geometry(layer, "Monsoon / falling rain", mesh)
+        self.object.visible_shadow = False
+        self.object.cycles.use_deform_motion = False
+        self.object.cycles.motion_steps = 1
+
+        tree = bpy.data.node_groups.new("Monsoon / instanced rain streaks", "GeometryNodeTree")
+        for direction in ("INPUT", "OUTPUT"):
+            tree.interface.new_socket(name="Geometry", in_out=direction, socket_type="NodeSocketGeometry")
+        scales = tree.nodes.new("GeometryNodeInputNamedAttribute")
+        scales.data_type = "FLOAT_VECTOR"
+        scales.inputs["Name"].default_value = "rain_scale"
+        length = tree.nodes.new("ShaderNodeSeparateXYZ")
+        set_input(tree, length.inputs[0], scales.outputs["Attribute"])
+        streaks = tree.nodes.new("GeometryNodeInstanceOnPoints")
+        set_input(tree, streaks.inputs["Points"], tree.nodes.new("NodeGroupInput").outputs["Geometry"])
+        set_input(tree, streaks.inputs["Selection"], length.outputs["Z"])
+        set_input(tree, streaks.inputs["Instance"], _geo_object(tree, drop).outputs["Geometry"])
+        set_input(tree, streaks.inputs["Rotation"], Vector(self.velocity).to_track_quat("Z", "Y").to_euler())
+        set_input(tree, streaks.inputs["Scale"], scales.outputs["Attribute"])
+        set_input(tree, tree.nodes.new("NodeGroupOutput").inputs["Geometry"], streaks.outputs["Instances"])
+        self.object.modifiers.new("World-space rain on stable points", "NODES").node_group = tree
+
+    def move(self, frame, camera_pos, storm):
+        if storm <= 0 and not self.active:
+            return
+        self.active = storm > 0
+        if self.active:
+            # Wrapping changes only which drops are sampled, never their fall velocity.
+            relative = self.start + (frame / FPS) * self.velocity - camera_pos
+            relative = (relative + self.half_extent) % (2 * self.half_extent) - self.half_extent
+            self.positions[:] = relative + camera_pos
+            edge = np.min(self.half_extent - np.abs(relative), axis=1)
+            lens = np.linalg.norm(relative, axis=1)
+            # Include half a streak so even its tip cannot enter the 2.2 m lens exclusion.
+            clear = smooth01((lens - 2.2 - self.sizes[:, 2] / 2) / 1.2)
+            self.scales[:] = self.sizes * (storm * clear * smooth01((edge - 4.) / 4.))[:, None]
+        else:
+            self.scales.fill(0)
+        mesh = self.object.data
+        mesh.vertices.foreach_set("co", self.positions.ravel())
+        mesh.attributes["rain_scale"].data.foreach_set("vector", self.scales.ravel())
+        mesh.update()
+
+
 class AirborneParticles:
     """Stable point IDs and continuous trajectories for the Cycles shutter samples."""
 
@@ -1113,7 +1184,8 @@ class Production:
         scene.view_settings.view_transform = "AgX"
         scene.view_settings.look = "AgX - Medium High Contrast"
         scene.view_settings.exposure = 0.16
-        self.sky, self.sky_fill, self.sky_tint, self.sky_transitions, self.sky_sweep = world_setup(scene, args)
+        (self.sky, self.sky_fill, self.sky_tint, self.sky_transitions, self.sky_sweep,
+         self.sky_exposure) = world_setup(scene, args)
         self.circuit = Circuit()
         self.signals = float_image("V5.3 stage signals / courts and terraces", ATLAS_SIZE, alpha=True)
         self.floorplan = float_image("V6 1024² die / R clock G relief or pulse B module A ranks",
@@ -1189,12 +1261,13 @@ class Production:
         self.tower_fire = tower_hearth(platform, lights, fire_mesh, hero_brazier_material())
         self.cavalry, self.charge_pennants = cavalry(horsemen, templates, lights, armor, helmet, poles,
                                                     fire, structures, self.frame_scale)
-        self.airborne = None
+        self.airborne = self.rain = None
         self.trails = ()
         if args.mode == "final":
             particles = collection(scene, "11 / Airborne particles and hoof dust")
             self.airborne = AirborneParticles(particles, templates, self.display_fire[0], self.tower_fire[0],
                                                self.braziers)
+            self.rain = RainStreaks(particles, templates)
             self.trails = courier_puffs(particles, len(self.cavalry))
         audio = PROJECT / "audio/epiphany_48s.wav"
         strip = scene.sequence_editor_create().strips.new_sound("Epiphany · first 48 seconds", str(audio), 1, 0)
@@ -1214,11 +1287,11 @@ class Production:
             scene.view_layers[0].material_override = solid("Neutral clay", (0.49, 0.47, 0.44), rough=0.77)
         else:
             scene.view_layers[0].material_override = wire_material()
-        self.snow_sockets = [
-            mat.node_tree.nodes["Winter snow"].outputs[0]
-            for mat in bpy.data.materials
-            if mat.use_nodes and "Winter snow" in mat.node_tree.nodes
-        ]
+        self.snow_sockets, self.wet_sockets = (
+            [mat.node_tree.nodes[name].outputs[0] for mat in bpy.data.materials
+             if mat.node_tree is not None and name in mat.node_tree.nodes]
+            for name in ("Winter snow", "Rain wetness")
+        )
         bpy.app.handlers.frame_change_pre.append(self._motion_frame)
         print(f"Scene ready: {2 * len(self.close_signals)} hero flags, {len(self.cavalry)} couriers, "
               f"36 basin watchtowers and {len(self.wall_beacons)} Great Wall beacons.",
@@ -1236,12 +1309,19 @@ class Production:
         for socket, value in zip(self.sky_transitions, (1 - winter, storm + dawn, dawn)):
             socket.default_value = value
         self.sky_sweep.default_value = solar_azimuth_sweep(frame)
-        self.sky_fill.default_value = weights @ (.79, .79, .68, .78)
+        flash = storm * sum(exp(-.5 * ((frame - center) / 1.6)**2)
+                            + .32 * exp(-.5 * ((frame - center - 4.5) / 1.9)**2)
+                            for center in (648, 768))
+        self.sky_fill.default_value = weights @ (.79, .79, .68, .78) + .82 * flash
+        self.sky_exposure.default_value = 1. + .9 * flash
         self.sky_tint.default_value = (*(weights @ (
-            (.54, .75, 1.14), (1.18, .87, .58), (.77, .74, .95), (.98, .63, .70)
+            (.54, .75, 1.14), (1.18, .87, .58), (.46, .60, .96), (.98, .63, .70)
         )), 1.)
-        self.key_sun.energy = weights @ (1.93, 3.82, 5.60, 5.12)
-        self.key_sun.color = weights @ ((1, .77, .54), (1, .65, .30), (1, .63, .27), (1, .59, .235))
+        self.key_sun.energy = weights @ (1.93, 3.82, 1.55, 5.55)
+        self.key_sun.color = weights @ ((1, .77, .54), (1, .65, .30), (.66, .78, .98), (1, .59, .235))
+        self.key_sun.angle = radians(.42 + 20. * storm)
+        for socket in self.wet_sockets:
+            socket.default_value = storm
         # Thick snow blanket completely covers ground in Beat 1 (f000-f205), then gradually melts (f205-f390).
         snow_cover = float(1.0 - smooth01((frame - 205.0) / 185.0))
         for socket in self.snow_sockets:
@@ -1254,8 +1334,8 @@ class Production:
             drift, clearing = self.cloud_drift
             drift.default_value = frame * .09
             clearing.default_value = weights @ (.045, .027, -.055, .28)
-        tint = weights @ ((.74, .82, .94), (.81, .58, .32), (.76, .48, .28), (.75, .46, .33))
-        for (clock, gain, color), density in zip(self.dust_clocks, ((.92, 1.66, 1.12, .59), (.85, 1.25, 1.0, .47))):
+        tint = weights @ ((.74, .82, .94), (.81, .58, .32), (.42, .50, .62), (.75, .46, .33))
+        for (clock, gain, color), density in zip(self.dust_clocks, ((.92, 1.66, 1.35, .59), (.85, 1.25, 1.15, .47))):
             clock.default_value = frame
             gain.default_value = weights @ density
             color.default_value = (*tint, 1.)
@@ -1380,7 +1460,10 @@ class Production:
             update_charge_pennant(pennant, frame, .73 * i)
         if self.airborne is not None:
             self.airborne.move(frame, pose.location)
-            move_courier_puffs(self.trails, frame, pose.location, weather_weights(frame)[1])
+            _, gale, storm, _ = weather_weights(frame)
+            rain = storm * smooth01((frame - 544.) / 24.) * (1. - smooth01((frame - 864.) / 40.))
+            self.rain.move(frame, pose.location, rain)
+            move_courier_puffs(self.trails, frame, pose.location, gale)
 
 
 def main():
@@ -1397,7 +1480,8 @@ def main():
                  "persistent_data": production.scene.render.use_persistent_data,
                  "vlsi_instances": production.die_counts,
                  "motion_blur_shutter": SHUTTER if production.scene.render.use_motion_blur else 0.,
-                 "particles": production.airborne.counts if production.airborne else {},
+                 "particles": {**production.airborne.counts, "rain_streaks": production.rain.count}
+                 if production.airborne else {},
                  "couriers": len(production.cavalry),
                  "great_wall_beacons": len(production.wall_beacons),
                  "hoof_dust_puffs": sum(map(len, production.trails))})

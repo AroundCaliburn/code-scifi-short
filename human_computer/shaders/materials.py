@@ -79,7 +79,7 @@ def _new(name):
     return mat, mat.node_tree, mat.node_tree.nodes.get("Principled BSDF")
 
 
-def solid(name, color, metal=0.0, rough=0.60, texture=0.0, emission=0.0):
+def solid(name, color, metal=0.0, rough=0.60, texture=0.0, emission=0.0, *, rain=False):
     mat, tree, shader = _new(name)
     rgba = (*color, 1)
     mat.diffuse_color = rgba
@@ -100,6 +100,10 @@ def solid(name, color, metal=0.0, rough=0.60, texture=0.0, emission=0.0):
         bump.inputs["Distance"].default_value = 0.042 if texture < 24 else 0.008
         set_input(tree, bump.inputs["Height"], grain)
         set_input(tree, shader.inputs["Normal"], bump.outputs[0])
+    if rain:
+        base = shader.inputs["Base Color"]
+        color = base.links[0].from_socket if base.is_linked else rgba
+        _rain_soak(tree, shader, color, rough, shader.inputs["Specular IOR Level"].default_value, .26)
     return mat
 
 
@@ -389,6 +393,24 @@ def _stone_pavers(tree, position, distance):
     return mix(tree, joint, slate, (.025, .019, .016, 1))
 
 
+def _rain_soak(tree, shader, color, roughness, dry_specular, wet_roughness):
+    """Darken the substrate and let water-smoothed highlights read through the storm."""
+    rain = tree.nodes.new("ShaderNodeValue")
+    rain.name = "Rain wetness"
+    wetness = rain.outputs[0]
+    wetness.default_value = 0.
+    color = mix(tree, wetness, color, (.68, .68, .68, 1.), "MULTIPLY")
+    rough = tree.nodes.new("ShaderNodeMix")
+    rough.data_type = "FLOAT"
+    for index, value in ((0, wetness), (2, roughness), (3, wet_roughness)):
+        set_input(tree, rough.inputs[index], value)
+    specular = math(tree, "ADD", dry_specular, math(tree, "MULTIPLY", wetness, .14))
+    set_input(tree, shader.inputs["Base Color"], color)
+    set_input(tree, shader.inputs["Roughness"], rough.outputs[0])
+    set_input(tree, shader.inputs["Specular IOR Level"], specular)
+    return color, wetness
+
+
 def spine_paving():
     mat, tree, shader = _new("Central spine / trodden dark slate")
     geo = tree.nodes.new("ShaderNodeNewGeometry")
@@ -397,10 +419,8 @@ def spine_paving():
     distance = tree.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
     base = _stone_pavers(tree, position, distance)
     color, rough, normal = _apply_snow_blanket(tree, base, .93, geo.outputs["Normal"], position, normal_z, scale=.08)
-    set_input(tree, shader.inputs["Base Color"], color)
-    set_input(tree, shader.inputs["Roughness"], rough)
+    _rain_soak(tree, shader, color, rough, .08, .24)
     set_input(tree, shader.inputs["Normal"], normal)
-    shader.inputs["Specular IOR Level"].default_value = .08
     return mat
 
 
@@ -537,10 +557,8 @@ def die_slate_material(floorplan):
     distance = tree.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
     base_color = mix(tree, .26, paving, _stone_pavers(tree, point, distance))
     color, rough, normal = _apply_snow_blanket(tree, base_color, .88, geo.outputs["Normal"], point, normal_z, scale=.06)
-    set_input(tree, shader.inputs["Base Color"], color)
-    set_input(tree, shader.inputs["Roughness"], rough)
+    _rain_soak(tree, shader, color, rough, .13, .24)
     set_input(tree, shader.inputs["Normal"], normal)
-    shader.inputs["Specular IOR Level"].default_value = .13
     return mat
 
 
@@ -604,16 +622,15 @@ def ground_material(image, floorplan):
     color, final_rough, final_normal = _apply_snow_blanket(
         tree, color, base_rough, bump.outputs[0], position, normal_z, scale=.055,
     )
-    set_input(tree, shader.inputs["Base Color"], color)
+    color, wetness = _rain_soak(tree, shader, color, final_rough, .13, .30)
     set_input(tree, shader.inputs["Normal"], final_normal)
-    set_input(tree, shader.inputs["Roughness"], final_rough)
     set_input(tree, shader.inputs["Metallic"], math(tree, "MULTIPLY", glint, .62))
-    shader.inputs["Specular IOR Level"].default_value = .13
     diffuse = tree.nodes.new("ShaderNodeBsdfDiffuse")
     set_input(tree, diffuse.inputs["Color"], color)
     set_input(tree, diffuse.inputs["Normal"], final_normal)
     surface = tree.nodes.new("ShaderNodeMixShader")
     matte = remap(tree, distance, 65, 410, .04, 1)
+    matte = math(tree, "MULTIPLY", matte, math(tree, "SUBTRACT", 1, math(tree, "MULTIPLY", wetness, .68)))
     set_input(tree, surface.inputs[0], math(tree, "MULTIPLY", matte, math(tree, "SUBTRACT", 1, glint)))
     set_input(tree, surface.inputs[1], shader.outputs[0])
     set_input(tree, surface.inputs[2], diffuse.outputs[0])
@@ -631,8 +648,6 @@ def stone_material(name, tone, image=None, formation=None):
     grain = noise(tree, point, 2.1, 3.0, .65)
     patches = noise(tree, point, .18, 2.5)
     stone = mix(tree, remap(tree, patches, .19, .78), low, high)
-    shader.inputs["Roughness"].default_value = .94
-    shader.inputs["Specular IOR Level"].default_value = .09
     bump = tree.nodes.new("ShaderNodeBump")
     bump.inputs["Strength"].default_value = .36
     bump.inputs["Distance"].default_value = .108
@@ -675,8 +690,7 @@ def stone_material(name, tone, image=None, formation=None):
     stone, final_rough, final_normal = _apply_snow_blanket(
         tree, stone, base_rough, base_normal, point, normal_z, scale=.085,
     )
-    set_input(tree, shader.inputs["Base Color"], stone)
-    set_input(tree, shader.inputs["Roughness"], final_rough)
+    _rain_soak(tree, shader, stone, final_rough, .09, .28)
     set_input(tree, shader.inputs["Normal"], final_normal)
     return mat
 
@@ -934,6 +948,24 @@ def airborne_mote(*, ember=False):
         set_input(tree, softness.inputs[1], clear.outputs[0])
         set_input(tree, softness.inputs[2], light_through.outputs[0])
         set_input(tree, output.inputs["Surface"], softness.outputs[0])
+    return mat
+
+
+def rain_water():
+    """Thin silver-blue water that transmits the sky and catches practical lights."""
+    mat, tree, shader = _new("Monsoon / translucent rainwater")
+    for name, value in (
+        ("Base Color", (.58, .74, .92, 1)), ("Roughness", .15),
+        ("IOR", 1.333), ("Specular IOR Level", .58), ("Transmission Weight", .58),
+    ):
+        shader.inputs[name].default_value = value
+    translucent = tree.nodes.new("ShaderNodeBsdfTranslucent")
+    translucent.inputs["Color"].default_value = (.63, .76, .92, 1)
+    scatter = tree.nodes.new("ShaderNodeMixShader")
+    scatter.inputs[0].default_value = .35
+    set_input(tree, scatter.inputs[1], shader.outputs[0])
+    set_input(tree, scatter.inputs[2], translucent.outputs[0])
+    set_input(tree, tree.nodes.get("Material Output").inputs["Surface"], scatter.outputs[0])
     return mat
 
 

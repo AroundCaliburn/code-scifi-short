@@ -139,8 +139,8 @@ def ambient_sky(plate):
 
 
 def weather_weights(frame):
-    """Winter, gale, storm break and dawn. Transitions overlap the musical beat cuts."""
-    gale, storm, dawn = (_smooth(lo, hi, frame) for lo, hi in ((244, 335), (532, 622), (817, 939)))
+    """Blizzard, sandstorm, monsoon and dawn in authored 24 fps time."""
+    gale, storm, dawn = (_smooth(lo, hi, frame) for lo, hi in ((244, 335), (532, 622), (864, 960)))
     return np.array((1 - gale, gale - storm, storm - dawn, dawn))
 
 
@@ -188,7 +188,7 @@ def _solar_radiance(u, altitude, pixel_angle):
 
 
 def weather_skies(plate):
-    """Charcoal twilight, choking sand, then two views of the same crimson sky."""
+    """Three sunless weather plates followed by the crimson triple-sun reveal."""
     height, width = plate.shape[:2]
     u = ((np.arange(width, dtype=np.float32) + .5) / width)[None, :]
     altitude = (((np.arange(height, dtype=np.float32) + .5) / height - .5) * np.pi)[:, None]
@@ -201,13 +201,13 @@ def weather_skies(plate):
     edges = (_smooth(.35, .48, dense) * (1 - _smooth(.49, .66, dense)))[..., None]
     band = np.exp(-.5 * ((altitude - .043) / .121)**2)[..., None]
     natural = np.minimum(plate[..., :3] @ LUMINANCE, .28)[..., None] * .027
-    autumn = ((.012, .009, .014) + band * (.245, .021, .012) * (1 - .74 * veil)
-              + edges * corona * .49)
+    apocalypse = ((.012, .009, .014) + band * (.245, .021, .012) * (1 - .74 * veil)
+                  + edges * corona * .49)
     profiles = (
-        ((.016, .024, .046) + band * (.033, .053, .080) * (1 - .73 * veil), .012, .32, .98),
-        ((.029, .017, .015) + band * (.26, .105, .036) * (1 - .73 * veil), .069, .47, .91),
-        (autumn * .81 + (.008, .009, .015), .80, .82, .89),
-        (autumn + band * (.062, .006, .003) * (1 - veil), 1., 1., .77),
+        ((.016, .024, .046) + band * (.033, .053, .080) * (1 - .73 * veil), 0., 0., 1.),
+        ((.029, .017, .015) + band * (.26, .105, .036) * (1 - .73 * veil), 0., 0., 1.),
+        ((.011, .016, .026) + band * (.028, .042, .060) * (1 - .82 * veil), 0., .03, 1.),
+        (apocalypse + band * (.062, .006, .003) * (1 - veil), 1., 1., .77),
     )
     for sky, exposure, haze, obscuration in profiles:
         image = np.ones_like(plate)

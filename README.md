@@ -28,11 +28,11 @@
 
 ## 实战效果展示（`human_computer/`）
 
-| Beat 1 · 暴风雪与 3D 立体积雪 (`f120`) | Beat 2 · 融雪过渡与传令骑兵 (`f260`) |
+| Beat 1 · 暴风雪与 3D 立体积雪 (`f120`) | Beat 2 · 沙暴与 18 m/s 传令骑兵冲锋 (`f350`) |
 | :---: | :---: |
 | ![Beat 1 Blizzard and 3D Snowdrifts](human_computer/docs/showcase/f120.jpg) | ![Beat 2 Thawing Basin and Cavalry](human_computer/docs/showcase/f260.jpg) |
 
-| Beat 3 · 35 层 CPU 金字塔与破云天光 (`f720`) | Beat 4 · 巨型长城烽火与三日凌空 (`f1020`) |
+| Beat 3 · 倾盆暴雨与湿润反光金字塔 (`f720`) | Beat 4 · 终幕压迫感三日凌空与长城烽火 (`f1020`) |
 | :---: | :---: |
 | ![Beat 3 CPU Pyramid and God Rays](human_computer/docs/showcase/f720.jpg) | ![Beat 4 Great Wall Beacons and Triple Suns](human_computer/docs/showcase/f1020.jpg) |
 
