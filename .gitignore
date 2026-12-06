@@ -1,0 +1,22 @@
+# macOS & Python
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+
+# Large media, renders, and downloaded third-party assets
+*.mp3
+*.wav
+*.mp4
+*.mov
+*.exr
+*.hdr
+*.blend
+*.blend1
+*.vdb
+
+ref/
+human_computer/renders/
+human_computer/assets/0ad/
+human_computer/assets/polyhaven/
+human_computer/assets/threejs/
