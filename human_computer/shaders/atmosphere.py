@@ -145,8 +145,9 @@ def weather_weights(frame):
 
 
 def solar_azimuth_sweep(frame):
-    """One continuous sky rotation carries the same three discs between the wide views."""
-    return np.radians(46.0 * (1 - _smooth(728, 996, frame)))
+    """Gentle continuous cloud drift across Beats 1-3 settling smoothly into the Beat 4 triple-sun alignment."""
+    drift = np.radians(9.0 * (1.0 - _smooth(0.0, 996.0, frame)))
+    return np.radians(46.0 * (1 - _smooth(728, 996, frame))) + drift
 
 
 def _solar_radiance(u, altitude, pixel_angle):
@@ -193,12 +194,20 @@ def weather_skies(plate):
     u = ((np.arange(width, dtype=np.float32) + .5) / width)[None, :]
     altitude = (((np.arange(height, dtype=np.float32) + .5) / height - .5) * np.pi)[:, None]
     core, corona = _solar_radiance(u, altitude, max(2 * np.pi / width, np.pi / height))
-    layer = altitude + .047 * np.sin(u * 17 * np.pi) + .098 * (_noise(u * 21, altitude * 9 + 13, 21) - .5)
-    low = _noise(u * 42, layer * 36 + 7, 42)
-    dense = (.58 * low + .28 * _noise(u * 77, layer * 60 + 4, 77)
-             + .14 * _noise(u * 164, layer * 125 + 16, 164))
-    veil = _smooth(.36, .68, dense)[..., None]
-    edges = (_smooth(.35, .48, dense) * (1 - _smooth(.49, .66, dense)))[..., None]
+    # Organic 2D domain-warped multi-octave storm clouds (zero periodic sine-wave horizontal bands).
+    warp_u = _noise(u * 14, altitude * 8 + 11, 14) - .5
+    warp_v = _noise(u * 16 + 5.3, altitude * 9 + 23, 16) - .5
+    cu = u + .042 * warp_u
+    cv = altitude + .115 * warp_v
+    dense = (
+        .44 * _noise(cu * 24, cv * 14 + 7, 24)
+        + .27 * _noise(cu * 48 + 3.1, cv * 28 + 4, 48)
+        + .16 * _noise(cu * 96 + 7.7, cv * 56 + 16, 96)
+        + .09 * _noise(cu * 192 + 1.9, cv * 112 + 31, 192)
+        + .04 * _noise(cu * 360 + 4.2, cv * 210 + 9, 360)
+    )
+    veil = _smooth(.34, .70, dense)[..., None]
+    edges = (_smooth(.32, .48, dense) * (1 - _smooth(.49, .68, dense)))[..., None]
     band = np.exp(-.5 * ((altitude - .043) / .121)**2)[..., None]
     natural = np.minimum(plate[..., :3] @ LUMINANCE, .28)[..., None] * .027
     apocalypse = ((.012, .009, .014) + band * (.245, .021, .012) * (1 - .74 * veil)

@@ -46,6 +46,7 @@ from wlib.pyramid import (  # noqa: E402
     DISPLAY_BRAZIER, DISPLAY_BRAZIER_HEIGHT, build_basin_relief, build_die_modules, build_display_foreground,
     build_display_hearth, build_display_snowdrifts, build_great_wall, build_pyramid, imported_structure,
 )
+from wlib.weather_vfx import generate_bolt_tree, lens_weather_plates, rain_spindle, rain_squall, snow_flutter, tube_geometry
 from wlib.soldier import (  # noqa: E402
     RANK_WIND_PHASES, SIGNAL_FLAG_SCALE, SIGNAL_HANDS, build_flag, build_hero_fittings, build_soldier, move_hero_arms,
     signal_arm_angle, signal_flag_angles, signal_grip, update_hero_flag,
@@ -71,7 +72,7 @@ def parse_args():
     parser.add_argument("--device", choices=("auto", "OPTIX", "CUDA", "HIP", "METAL", "CPU"), default="auto")
     parser.add_argument("--sky", choices=("auto", "glsl", "numpy"), default="auto")
     parser.add_argument("--no-motion-blur", action="store_true", help="Evaluate the center frame only.")
-    parser.add_argument("--out-dir", type=Path, default=PROJECT / "renders/anchors/v14_1")
+    parser.add_argument("--out-dir", type=Path, default=PROJECT / "renders/anchors/v15_1")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     try:
         size = tuple(map(int, args.res.lower().split("x")))
@@ -326,13 +327,37 @@ def compositor(scene):
     set_input(tree, grade.inputs[6], lens.outputs["Image"])
     optical_gain = math(tree, "MULTIPLY", shoulder, factor)
     set_input(tree, grade.inputs[7], math(tree, "MULTIPLY", optical_gain, grain.outputs["Image"]))
+    size = scene.render.resolution_x, scene.render.resolution_y
+    half = tuple((length + 1) // 2 for length in size)
+    plates, sockets = [], []
+    for name in ("Lens frost / ice ferns", "Wet lens / XY pixel offsets", "Wet lens / soft glass sheen"):
+        image = tree.nodes.new("CompositorNodeImage")
+        image.image = float_image(name, half, alpha=True)
+        plates.append(image.image)
+        scale = tree.nodes.new("CompositorNodeScale")
+        scale.inputs["Type"].default_value = "Relative"
+        scale.inputs["X"].default_value = size[0] / half[0]
+        scale.inputs["Y"].default_value = size[1] / half[1]
+        set_input(tree, scale.inputs["Image"], image.outputs["Image"])
+        sockets.append(scale.outputs["Image"])
+    frost, offset, droplets = sockets
+    displace = tree.nodes.new("CompositorNodeDisplace")
+    set_input(tree, displace.inputs["Image"], grade.outputs[2])
+    set_input(tree, displace.inputs["Displacement"], offset)
+    surface = displace.outputs["Image"]
+    for plate in (droplets, frost):
+        composite = tree.nodes.new("CompositorNodeAlphaOver")
+        composite.inputs["Straight Alpha"].default_value = True
+        set_input(tree, composite.inputs["Background"], surface)
+        set_input(tree, composite.inputs["Foreground"], plate)
+        surface = composite.outputs["Image"]
     fade = tree.nodes.new("ShaderNodeMix")
     fade.data_type = "RGBA"
     fade.inputs[0].default_value = 1
     fade.inputs[6].default_value = (0, 0, 0, 1)
-    set_input(tree, fade.inputs[7], grade.outputs[2])
+    set_input(tree, fade.inputs[7], surface)
     set_input(tree, output.inputs["Image"], fade.outputs[2])
-    return fade.inputs[0], grain.image
+    return fade.inputs[0], grain.image, plates
 
 
 def update_grain(image, frame):
@@ -884,80 +909,54 @@ def smooth01(value):
     return t * t * (3. - 2. * t)
 
 
-def _lightning_channel(start, end, rng, levels, lateral):
-    """Displace horizontal midpoints while keeping the channel's descent monotonic."""
-    channel = np.array((start, end), dtype=float)
-    for _ in range(levels):
-        segments = len(channel) - 1
-        middle = (channel[:-1] + channel[1:]) * .5
-        middle[:, :2] += rng.uniform(-lateral, lateral, (segments, 2))
-        refined = np.empty((segments * 2 + 1, 3))
-        refined[::2], refined[1::2] = channel, middle
-        channel = refined
-        lateral *= .62
-    return channel
-
-
 def storm_lightning(layer, lights, ridge):
-    """Grow each strike down the vertical above a contact on the surveyed terrain."""
+    """Stage three cloud-to-ground return strokes with coaxial corona."""
     cues = ((-.46, 3300., 1800.), (.32, 3000., 1710.), (-.46, 3100., 1610.))
     bolts = []
     for index, (frame, (screen_x, distance, cloud_base)) in enumerate(zip(LIGHTNING_FRAMES, cues), start=1):
         camera, projection = camera_pose(frame).matrices()
         right, heading = camera[:2, 0], -camera[:2, 2]
         heading /= np.linalg.norm(heading)
-        xy = camera[:2, 3] + distance * (heading + (screen_x / projection[0, 0]) * right)
+        origin = camera[:3, 3]
+        xy = origin[:2] + distance * (heading + screen_x / projection[0, 0] * right)
         hit, terrain, _, _ = ridge.ray_cast((*xy, 1900.), (0., 0., -1.))
-        ground = max(0., terrain.z) if hit else 0.
-        contact = np.array((*xy, ground))
-        top = np.array((*xy, cloud_base))
+        contact = np.array((*xy, max(0., terrain.z) if hit else 0.))
         rng = np.random.default_rng(SEED + 310 * index)
-        top[:2] += rng.uniform(-64., 64., 2)
-        trunk = _lightning_channel(top, contact, rng, 6, 64.)
-        builder = MeshBuilder()
-
-        def tube_path(path, start_radius, end_radius, material):
-            radii = np.linspace(start_radius, end_radius, len(path) - 1)
-            for i, (a, b, radius) in enumerate(zip(path, path[1:], radii)):
-                axis = (b - a) / np.linalg.norm(b - a)
-                overlap = axis * radius * .32
-                # Keep the two exposed end caps exactly on the cloud and ground anchors.
-                builder.tube(a - overlap if i else a, b + overlap if i < len(radii) - 1 else b,
-                             radius, material, seg=6)
-
-        tube_path(trunk, 2.58, .88, 0)
-        view = np.column_stack((trunk, np.ones(len(trunk)))) @ (projection @ np.linalg.inv(camera)).T
-        entry = np.flatnonzero(view[:, 1] <= .99 * view[:, 3])[0]
-        anchors = np.linspace(min(entry - 3, 49), 60, 5, dtype=int)
-        for fork, anchor in enumerate(anchors):
-            start = trunk[anchor]
-            drop = (start[2] - ground) * rng.uniform(.27, .55)
-            angle = radians(rng.uniform(25., 45.))
-            bearing = np.arctan2(right[1], right[0]) + rng.uniform(-.52, .52) + np.pi * (fork % 2)
-            reach = np.tan(angle) * drop
-            end = start + (cos(bearing) * reach, sin(bearing) * reach, -drop)
-            branch = _lightning_channel(start, end, rng, 3, .12 * reach)
-            tube_path(branch, .88, .35, 1)
-
-        core, core_strength = lightning_plasma("Filament")
-        forks, fork_strength = lightning_plasma("Forks")
-        mesh = builder.to_blender(f"Monsoon lightning {index} / f{frame}", layer, [core, forks])
-        mesh.hide_render = True
-        mesh.visible_shadow = False
-        mesh.cycles.use_motion_blur = False
-        glow = light(lights, f"Lightning {index} / valley bounce", "POINT", (.70, .84, 1.), 0.,
-                     contact + (0., 0., 95.), 85.)
-        bolts.append((mesh, glow, core_strength, fork_strength))
+        cloud = np.array((*xy, cloud_base))
+        cloud[:2] += rng.uniform(-64., 64., 2)
+        tree = generate_bolt_tree(cloud, contact, rng, jitter=64., fork_from=.43, branch_prob=.38)
+        mesh = MeshBuilder()
+        for generation, channels in enumerate(tree):
+            radius, tip = ((1.05, .50), (.46, .24), (.22, .10))[generation]
+            for path in channels:
+                mesh.add(*tube_geometry(path, radius, tip), 2 if generation == 2 else 0)
+                if generation != 2:
+                    mesh.add(*tube_geometry(path, 5.5 * radius, 5.5 * tip, 10), 1)
+        palette, brightness = lightning_plasma()
+        bolt = mesh.to_blender(f"Monsoon lightning / mid_sky / f{frame}", layer, palette)
+        bolt.data.polygons.foreach_set("use_smooth", [p.material_index == 1 for p in bolt.data.polygons])
+        bolt["arc_segments"] = [sum(len(path) - 1 for path in channels) for channels in tree]
+        bolt["cloud_origin"], bolt["terrain_contact"] = cloud.tolist(), contact.tolist()
+        bolt.hide_render, bolt.visible_shadow = True, False
+        bolt.cycles.use_motion_blur = False
+        path = tree[0][0]
+        upper = path[np.argmin(abs(path[:, 2] - 975.))]
+        source = light(lights, f"Lightning {index} / thundercloud", "POINT", (.59, .75, 1.), 0., upper, 210.)
+        impact = light(lights, f"Lightning {index} / ground impact", "POINT", (.70, .84, 1.), 0.,
+                       contact + (0., 0., 24.), 54.)
+        bolts.append((bolt, brightness, source, impact))
     return bolts
 
 
 class RainStreaks:
     """Two camera-centered curtains sampled from world-space falling rain."""
 
-    curtains = ((3200, (-8.6, -6.4, 1.2), (8.6, 6.4, 21.4)),
-                (2800, (-26., -19., 24.), (26., 19., 56.)))
+    curtains = ((5200, (-8.6, -6.4, .8), (8.6, 6.4, 21.4)),
+                (3800, (-26., -19., 24.), (26., 19., 56.)))
     count = sum(curtain[0] for curtain in curtains)
-    velocity = np.array((-8.5, -3.5, -26.))
+    squall_wind = (-11.5, -4.5, -24.5)
+    # Crosswind bias keeps the slant readable from the fixed orbit camera.
+    velocity = np.array((-9.1, 4.9, -24.5))
 
     def __init__(self, layer, templates):
         rng = np.random.default_rng(SEED + 729)
@@ -969,22 +968,26 @@ class RainStreaks:
         self.upper = np.repeat([upper for _, _, upper in self.curtains], [n for n, _, _ in self.curtains], axis=0)
         self.span = self.upper - self.lower
         self.start = rng.uniform(self.lower, self.upper)
-        radii = rng.uniform(.0045, .0085, self.count)
-        self.sizes = np.column_stack((radii, radii, rng.uniform(.65, 1.30, self.count)))
+        radii = rng.uniform(.004, .0085, self.count)
+        self.drop_seed = rng.random(self.count)
+        self.sizes = np.column_stack((radii, radii, rng.uniform(.72, 1.24, self.count)))
         self.positions = np.zeros((self.count, 3), dtype=np.float32)
         self.scales = np.zeros_like(self.positions)
         self.active = False
 
-        # A folded single-surface ribbon keeps light streaks from accumulating as an opaque sheet.
         builder = MeshBuilder()
-        builder.add([(0, 0, -.5), (1, 0, .21), (0, .30, .21), (-1, 0, .21), (0, 0, .5)],
-                    [(0, 1, 2), (0, 2, 3), (1, 4, 2), (2, 4, 3)])
+        vertices, faces, uv = rain_spindle()
+        builder.add(vertices, faces)
         material, self.flash = rain_water()
         drop = builder.to_blender("Rain streak prototype", templates, [material])
+        drop.data.uv_layers.new(name="Tail-to-head").uv.foreach_set(
+            "vector", np.ascontiguousarray(uv[[loop.vertex_index for loop in drop.data.loops]]).ravel())
+        drop.data.polygons.foreach_set("use_smooth", [True] * len(drop.data.polygons))
         drop.location.z = -14_000
         mesh = bpy.data.meshes.new("Monsoon drop IDs")
         mesh.vertices.add(self.count)
         mesh.attributes.new("rain_scale", "FLOAT_VECTOR", "POINT")
+        mesh.attributes.new("rain_fall", "FLOAT_VECTOR", "POINT")
         mesh.attributes.new("id", "INT", "POINT").data.foreach_set("value", np.arange(self.count, dtype=np.int32))
         self.object = add_geometry(layer, "Monsoon / falling rain", mesh)
         self.object.visible_shadow = False
@@ -1003,7 +1006,13 @@ class RainStreaks:
         set_input(tree, streaks.inputs["Points"], tree.nodes.new("NodeGroupInput").outputs["Geometry"])
         set_input(tree, streaks.inputs["Selection"], length.outputs["Z"])
         set_input(tree, streaks.inputs["Instance"], _geo_object(tree, drop).outputs["Geometry"])
-        set_input(tree, streaks.inputs["Rotation"], Vector(self.velocity).to_track_quat("Z", "Y").to_euler())
+        fall = tree.nodes.new("GeometryNodeInputNamedAttribute")
+        fall.data_type = "FLOAT_VECTOR"
+        fall.inputs["Name"].default_value = "rain_fall"
+        angle = tree.nodes.new("FunctionNodeAlignRotationToVector")
+        angle.axis = "Z"
+        set_input(tree, angle.inputs["Vector"], fall.outputs["Attribute"])
+        set_input(tree, streaks.inputs["Rotation"], angle.outputs["Rotation"])
         set_input(tree, streaks.inputs["Scale"], scales.outputs["Attribute"])
         set_input(tree, tree.nodes.new("NodeGroupOutput").inputs["Geometry"], streaks.outputs["Instances"])
         self.object.modifiers.new("World-space rain on stable points", "NODES").node_group = tree
@@ -1013,20 +1022,29 @@ class RainStreaks:
             return
         self.active = storm > 0
         if self.active:
-            offset = self.start + (frame / FPS) * self.local_velocity - np.asarray(camera_pos) @ self.basis
+            time = frame / FPS
+            offset = self.start + time * self.local_velocity - np.asarray(camera_pos) @ self.basis
             relative = self.lower + (offset - self.lower) % self.span
+            world = relative @ self.basis.T + camera_pos
+            gust = rain_squall(world, time, self.squall_wind)
+            fall_progress = 1. - (relative[:, 1] - self.lower[:, 1]) / self.span[:, 1]
+            bend = (fall_progress**2 - .25) * (.33 + .41 * self.drop_seed) * gust
+            relative[:, 0] += bend
             self.positions[:] = relative @ self.basis.T + camera_pos
             edge = np.minimum(relative - self.lower, self.upper - relative)
-            # The entry side nearest the lens stays populated for close-passing rain.
             near = slice(0, self.curtains[0][0])
             edge[near, 2] = (self.upper - relative)[near, 2]
             fade = smooth01((edge.min(axis=1) - .45) / 1.8)
-            fade[near] *= smooth01((relative[near, 2] - self.lower[near, 2]) / .75)
+            fade[near] *= smooth01((relative[near, 2] - self.lower[near, 2]) / .65)
             half = self.sizes[:, 2] / 2
             along = np.clip(relative @ self.fall, -half, half)
             closest = np.linalg.norm(relative - along[:, None] * self.fall, axis=1) - self.sizes[:, 0]
             clear = smooth01((closest - .35) / .20)
-            self.scales[:] = self.sizes * (storm * clear * fade)[:, None]
+            self.scales[:] = self.sizes * (storm * clear * fade * (.53 + .47 * gust))[:, None]
+            vectors = self.velocity + ((gust - .7) * 1.15)[:, None] * self.basis[:, 0]
+            self.scales[:, 2] *= np.linalg.norm(vectors, axis=1) / np.linalg.norm(self.velocity)
+            self.object.data.attributes["rain_fall"].data.foreach_set(
+                "vector", np.ascontiguousarray(vectors, dtype=np.float32).ravel())
         else:
             self.scales.fill(0)
         mesh = self.object.data
@@ -1041,9 +1059,9 @@ class AirborneParticles:
     def __init__(self, layer, templates, display_fire, tower_fire, braziers):
         rng = np.random.default_rng(SEED + 410)
         fields = (
-            (14000, (-20, -42, .30), (6, 36, 11.5), (.014, .028), (7.5, 12.)),
-            (14000, (-30, -45, .30), (15, 55, 16.), (.008, .016), (14.5, 21.)),
-            (5500, (-17, -39, 1.65), (-4, 31, 2.12), (.007, .015), (13.5, 21.)),
+            (5000, (-19, -42, .30), (6, 36, 11.), (.020, .042), (4.5, 8.)),
+            (24000, (-34, -46, .30), (18, 60, 18.), (.013, .026), (10.5, 16.5)),
+            (5000, (-17, -39, 1.12), (-4, 31, 2.27), (.010, .020), (14., 21.)),
             (2500, (-145, 80, 2.00), (55, 320, 68.0), (.020, .056), (13.5, 21.)),
             (800, (-250, 360, 55), (-90, 520, 130), (.022, .060), (13.5, 21.)),
         )
@@ -1053,7 +1071,6 @@ class AirborneParticles:
         self.gale_snow = slice(fields[0][0], fields[0][0] + fields[1][0])
         self.gust = rng.uniform(0, 2 * np.pi, self.dust.shape)
         self.wind = rng.uniform((.75, .45, .28), (2.40, 1.55, .85), self.dust.shape)
-        self.wind[self.readable_snow] *= .38
         # Continuous wrap-safe gale trajectories for fierce diagonal blizzard & sandstorm streaks.
         dcount = len(self.dust)
         self.gale_period = rng.uniform(1.15, 2.35, dcount)
@@ -1064,6 +1081,13 @@ class AirborneParticles:
         self.spindrift = slice(self.gale_snow.stop, self.gale_snow.stop + fields[2][0])
         self.gale_vel[self.spindrift, :2] *= 1.23
         self.gale_vel[self.spindrift, 2] *= .09
+        motion = np.random.default_rng(SEED + 411)
+        self.flake_seed = motion.random(dcount)
+        self.flutter_amplitude = self.wind[:, 0] * .20
+        self.flutter_amplitude[self.readable_snow] *= 1.7
+        self.flutter_amplitude[self.spindrift] *= .27
+        self.rotation_seed = motion.uniform(-np.pi, np.pi, (dcount, 3))
+        self.rotation_speed = motion.uniform(-2.5, 2.5, (dcount, 3))
 
         sources = [(display_fire.location, 128, .0105, 2.3), (tower_fire.location, 96, .022, 2.8)]
         sources.extend((flame.location, 48, .051, 5.7) for flame, _ in braziers)
@@ -1109,6 +1133,7 @@ class AirborneParticles:
         mesh = bpy.data.meshes.new("Airborne particles / stable point IDs")
         mesh.vertices.add(self.count)
         mesh.attributes.new("radius_xyz", "FLOAT_VECTOR", "POINT")
+        mesh.attributes.new("flake_rotation", "FLOAT_VECTOR", "POINT")
         group = mesh.attributes.new("is_ember", "BOOLEAN", "POINT")
         group.data.foreach_set("value", np.arange(self.count) >= len(self.dust))
         ids = mesh.attributes.new("id", "INT", "POINT")
@@ -1132,24 +1157,40 @@ class AirborneParticles:
         invert.operation = "NOT"
         set_input(tree, invert.inputs[0], kind.outputs["Attribute"])
         combined = tree.nodes.new("GeometryNodeJoinGeometry")
-        for tag, ember, selection in (("Mineral grain", False, invert.outputs[0]),
+        rotation = tree.nodes.new("GeometryNodeInputNamedAttribute")
+        rotation.data_type = "FLOAT_VECTOR"
+        rotation.inputs["Name"].default_value = "flake_rotation"
+        for tag, ember, selection in (("Feathered snow crystal", False, invert.outputs[0]),
                                        ("Brazier spark", True, kind.outputs["Attribute"])):
             source = MeshBuilder()
-            source.add([(1, 0, 0), (-.78, .14, 0), (-.18, .84, 0),
-                        (-.12, -.69, 0), (.12, -.08, .75), (.04, .12, -.50)],
-                       [(0, 2, 4), (2, 1, 4), (1, 3, 4), (3, 0, 4),
-                        (2, 0, 5), (1, 2, 5), (3, 1, 5), (0, 3, 5)], 0)
+            if ember:
+                source.add([(1, 0, 0), (-.78, .14, 0), (-.18, .84, 0),
+                            (-.12, -.69, 0), (.12, -.08, .75), (.04, .12, -.50)],
+                           [(0, 2, 4), (2, 1, 4), (1, 3, 4), (3, 0, 4),
+                            (2, 0, 5), (1, 2, 5), (3, 1, 5), (0, 3, 5)])
+            else:
+                angles = np.arange(12) * np.pi / 6
+                edge = 1. - .18 * (np.arange(12) % 2)
+                rings = np.column_stack((np.cos(angles) * edge, np.sin(angles) * edge,
+                                         .14 * np.sin(angles * 3. + .7)))
+                source.add(np.vstack(((.06, -.08, .28), rings)),
+                           [(0, i + 1, (i + 1) % 12 + 1) for i in range(12)])
             material = airborne_mote(ember=ember)
+            asset = source.to_blender(tag, templates, [material])
             if not ember:
                 self.frost = material.node_tree.nodes["Winter flurries"].outputs[0]
-            asset = source.to_blender(tag, templates, [material])
+                uv = asset.data.uv_layers.new(name="Feathered crystal")
+                xy = np.array([asset.data.vertices[loop.vertex_index].co[:2] for loop in asset.data.loops])
+                uv.uv.foreach_set("vector", np.ascontiguousarray(xy * .5 + .5, dtype=np.float32).ravel())
+                asset.data.polygons.foreach_set("use_smooth", [True] * len(asset.data.polygons))
             asset.location.z = -14_000
             node = tree.nodes.new("GeometryNodeInstanceOnPoints")
             set_input(tree, node.inputs["Points"], points)
             set_input(tree, node.inputs["Selection"], selection)
             set_input(tree, node.inputs["Instance"], _geo_object(tree, asset).outputs["Geometry"])
             set_input(tree, node.inputs["Scale"], scale.outputs["Attribute"])
-            set_input(tree, node.inputs["Rotation"], (0, .16, atan2(BLIZZARD_WIND[1], BLIZZARD_WIND[0])))
+            attitude = (0., .16, atan2(BLIZZARD_WIND[1], BLIZZARD_WIND[0])) if ember else rotation.outputs["Attribute"]
+            set_input(tree, node.inputs["Rotation"], attitude)
             tree.links.new(node.outputs["Instances"], combined.inputs[0])
         set_input(tree, output, combined.outputs[0])
         self.object.modifiers.new("Motes and sparks on stable points", "NODES").node_group = tree
@@ -1160,16 +1201,17 @@ class AirborneParticles:
         # Continuous wrap-safe diagonal blizzard/gale motion with smooth end-of-cycle fade.
         gale_age = (t / self.gale_period + self.gale_phase) % 1.0
         gale_env = smooth01(gale_age / .08) * (1.0 - smooth01((gale_age - .84) / .14))
-        swirl = self.wind * np.sin(frame * np.array((.14, .11, .16)) + self.gust)
-        swirl[self.spindrift, 2] *= .16
-        self.positions[:count] = self.dust + (gale_age[:, None] - .5) * self.gale_period[:, None] * self.gale_vel + .45 * swirl
+        flutter = snow_flutter(t, self.flake_seed, self.gust[:, 0], self.flutter_amplitude)
+        flutter[self.spindrift, 2] *= .12
+        drift = (gale_age - .5) * self.gale_period + .12 * gale_age**2
+        self.positions[:count] = self.dust + drift[:, None] * self.gale_vel + flutter
         winter = 1.0 - smooth01((frame - 220.0) / 110.0)
-        stretch = 1.0 + 1.85 * winter
         gale_r = self.grain * gale_env
         gale_r[self.spindrift] *= winter
-        self.scales[:count] = gale_r[:, None] * (stretch, .62, .62)
-        slow = self.readable_snow
-        self.scales[slow] = gale_r[slow, None] * (1.03 + .46 * winter, .83, .79)
+        self.scales[:count] = gale_r[:, None]
+        euler = np.zeros_like(self.positions)
+        euler[:count] = self.rotation_seed + t * self.rotation_speed + .23 * np.sin(t * 1.7 + self.rotation_seed)
+        self.object.data.attributes["flake_rotation"].data.foreach_set("vector", euler.ravel())
         age = (frame / self.flight + self.offset) % 1.
         # The dormant part of each cycle returns the point while the spark has no size.
         rise = smooth01(age / .82) * (1 - smooth01((age - .84) / .13))
@@ -1201,7 +1243,7 @@ class AirborneParticles:
         camera_distance = np.linalg.norm(self.positions - camera_pos, axis=1)
         lens_fade = smooth01((camera_distance - 1.8) / .64)
         snow = slice(None, self.spindrift.stop)
-        lens_fade[snow] = smooth01((camera_distance[snow] - .40) / .25)
+        lens_fade[snow] = smooth01((camera_distance[snow] - .35) / .20)
         self.scales *= lens_fade[:, None]
         mesh = self.object.data
         mesh.vertices.foreach_set("co", self.positions.ravel())
@@ -1377,7 +1419,7 @@ class Production:
         if args.mode == "final":
             self.cloud_drift = shadow_stencil(environment)
             self.dust_clocks = basin_dust(collection(scene, "09 / Animated volumetric dust"))
-            self.fade, self.grain = compositor(scene)
+            self.fade, self.grain, self.lens_weather = compositor(scene)
         elif args.mode == "clay":
             scene.view_layers[0].material_override = solid("Neutral clay", (0.49, 0.47, 0.44), rough=0.77)
         else:
@@ -1408,11 +1450,12 @@ class Production:
                              + .33 * exp(-.5 * ((frame - center - 4.) / 1.3)**2))
                   if -3.0 <= frame - center <= 6.5 else 0. for center in LIGHTNING_FRAMES]
         flash = sum(pulses)
-        for (bolt, lamp, core, forks), pulse in zip(self.lightning, pulses):
+        for (bolt, controls, source, impact), pulse in zip(self.lightning, pulses):
             bolt.hide_render = pulse < .09
-            core.default_value = 9.5 * pulse
-            forks.default_value = 5.5 * pulse
-            lamp.data.energy = 12_000_000. * pulse
+            for strength, peak in controls:
+                strength.default_value = peak * pulse
+            source.data.energy = 23_000_000. * pulse
+            impact.data.energy = 8_500_000. * pulse
         if self.rain is not None:
             self.rain.flash.default_value = flash
         self.sky_fill.default_value = weights @ (.79, .79, .68, .78) + .55 * flash
@@ -1461,6 +1504,10 @@ class Production:
         if self.fade is not None:
             self.fade.default_value = picture_fade(frame)
             update_grain(self.grain, output_frame)
+            winter, _, storm, _ = weather_weights(frame)
+            resolution = self.scene.render.resolution_x, self.scene.render.resolution_y
+            for image, plate in zip(self.lens_weather, lens_weather_plates(resolution, frame, winter, storm)):
+                upload(image, plate)
         self.scene.frame_set(output_frame)
         return pose
 

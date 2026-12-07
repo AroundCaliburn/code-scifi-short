@@ -926,6 +926,11 @@ def drifting_dust(name, strength, frequency, speed, gate):
     return mat, (frame.outputs[0], gain.outputs[0], volume.inputs["Color"])
 
 
+def _face_mask(tree, exponent):
+    facing = tree.nodes.new("ShaderNodeLayerWeight").outputs["Facing"]
+    return math(tree, "POWER", math(tree, "SUBTRACT", 1., facing), exponent)
+
+
 def airborne_mote(*, ember=False):
     name = "Airborne embers / incandescent orange" if ember else "Airborne dust / sunlit mineral grains"
     mat, tree, shader = _new(name)
@@ -941,25 +946,35 @@ def airborne_mote(*, ember=False):
         frost = tree.nodes.new("ShaderNodeValue")
         frost.name = "Winter flurries"
         set_input(tree, shader.inputs["Base Color"], mix(tree, frost.outputs[0],
-                  (.48, .34, .21, 1), (.94, .97, 1., 1)))
+                  (.48, .34, .21, 1), (.95, .98, 1., 1)))
         shader.inputs["Roughness"].default_value = .90
         shader.inputs["Specular IOR Level"].default_value = .08
         transmission = tree.nodes.new("ShaderNodeBsdfTranslucent")
         set_input(tree, transmission.inputs["Color"], mix(tree, frost.outputs[0],
                   (.63, .48, .31, 1), (.95, .98, 1.0, 1)))
         light_through = tree.nodes.new("ShaderNodeMixShader")
-        light_through.inputs[0].default_value = .46
+        light_through.inputs[0].default_value = .55
         set_input(tree, light_through.inputs[1], shader.outputs[0])
         set_input(tree, light_through.inputs[2], transmission.outputs[0])
         ice_bounce = tree.nodes.new("ShaderNodeEmission")
         ice_bounce.inputs["Color"].default_value = (.78, .88, 1., 1)
-        set_input(tree, ice_bounce.inputs["Strength"], math(tree, "MULTIPLY", frost.outputs[0], .18))
+        set_input(tree, ice_bounce.inputs["Strength"], math(tree, "MULTIPLY", frost.outputs[0], .34))
         lit = tree.nodes.new("ShaderNodeAddShader")
         set_input(tree, lit.inputs[0], light_through.outputs[0])
         set_input(tree, lit.inputs[1], ice_bounce.outputs[0])
         clear = tree.nodes.new("ShaderNodeBsdfTransparent")
         softness = tree.nodes.new("ShaderNodeMixShader")
-        set_input(tree, softness.inputs[0], remap(tree, frost.outputs[0], 0.0, 1.0, .58, .96))
+        uv = tree.nodes.new("ShaderNodeTexCoord").outputs["UV"]
+        radius = tree.nodes.new("ShaderNodeVectorMath")
+        radius.operation = "DISTANCE"
+        set_input(tree, radius.inputs[0], uv)
+        radius.inputs[1].default_value = (.5, .5, 0.)
+        edge = remap(tree, radius.outputs["Value"], .14, .5, .90, 0.)
+        glint = math(tree, "MAXIMUM", 0., math(tree, "SINE", math(tree, "MULTIPLY", radius.outputs["Value"], 32.)))
+        set_input(tree, shader.inputs["Specular IOR Level"], remap(tree, glint, 0., 1., .08, .19))
+        tumble = remap(tree, _face_mask(tree, 1.8), 0., 1., .45, 1.)
+        feather = math(tree, "MULTIPLY", edge, tumble)
+        set_input(tree, softness.inputs[0], remap(tree, frost.outputs[0], 0., 1., .58, feather))
         set_input(tree, softness.inputs[1], clear.outputs[0])
         set_input(tree, softness.inputs[2], lit.outputs[0])
         set_input(tree, output.inputs["Surface"], softness.outputs[0])
@@ -968,34 +983,39 @@ def airborne_mote(*, ember=False):
 
 
 def rain_water():
-    """Thin silver-blue water that transmits the sky and catches practical lights."""
-    mat, tree, shader = _new("Monsoon / translucent rainwater")
-    for name, value in (
-        ("Base Color", (.49, .66, .83, 1)), ("Roughness", .10),
-        ("IOR", 1.333), ("Specular IOR Level", .63),
-    ):
-        shader.inputs[name].default_value = value
-    translucent = tree.nodes.new("ShaderNodeBsdfTranslucent")
-    translucent.inputs["Color"].default_value = (.63, .76, .92, 1)
+    """Watery head glints and a tail that feathers to transparency along the ribbon UV."""
+    mat, tree, shader = _new("Monsoon / tapered silver water")
+    tree.nodes.remove(shader)
+    u, v, _ = split(tree, tree.nodes.new("ShaderNodeTexCoord").outputs["UV"])
+    head = math(tree, "MULTIPLY", remap(tree, v, .19, .85), remap(tree, v, .94, 1., 1., 0.))
+    edge = remap(tree, math(tree, "ABSOLUTE", math(tree, "SUBTRACT", u, .5)), .19, .5, 1., 0.)
+    glossy = tree.nodes.new("ShaderNodeBsdfAnisotropic")
+    glossy.inputs["Color"].default_value = (.67, .81, 1., 1.)
+    glossy.inputs["Roughness"].default_value = .06
+    fresnel = tree.nodes.new("ShaderNodeFresnel")
+    fresnel.inputs["IOR"].default_value = 1.333
+    diffuse = tree.nodes.new("ShaderNodeBsdfTranslucent")
+    diffuse.inputs["Color"].default_value = (.51, .65, .83, 1.)
     scatter = tree.nodes.new("ShaderNodeMixShader")
-    scatter.inputs[0].default_value = .27
-    set_input(tree, scatter.inputs[1], shader.outputs[0])
-    set_input(tree, scatter.inputs[2], translucent.outputs[0])
+    set_input(tree, scatter.inputs[0], remap(tree, fresnel.outputs[0], 0., .36, .18, .86))
+    set_input(tree, scatter.inputs[1], diffuse.outputs[0])
+    set_input(tree, scatter.inputs[2], glossy.outputs[0])
     flash = tree.nodes.new("ShaderNodeValue")
     flash.name = "Lightning on rainfall"
-    flash.outputs[0].default_value = 0.
     rim = tree.nodes.new("ShaderNodeEmission")
-    rim.inputs["Color"].default_value = (.62, .78, .98, 1.)
-    strength = math(tree, "MULTIPLY_ADD", flash.outputs[0], .58)
-    strength.node.inputs[2].default_value = .32
-    set_input(tree, rim.inputs["Strength"], strength)
+    rim.inputs["Color"].default_value = (.63, .79, .98, 1.)
+    glint = math(tree, "MULTIPLY_ADD", flash.outputs[0], .952)
+    glint.node.inputs[2].default_value = .561
+    set_input(tree, rim.inputs["Strength"], math(tree, "MULTIPLY", glint, head))
     water = tree.nodes.new("ShaderNodeAddShader")
     set_input(tree, water.inputs[0], scatter.outputs[0])
     set_input(tree, water.inputs[1], rim.outputs[0])
+    ray = tree.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
     random = tree.nodes.new("ShaderNodeObjectInfo").outputs["Random"]
-    opacity = remap(tree, random, .18, .85, .06, .24)
-    distance = tree.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
-    opacity = math(tree, "MULTIPLY", opacity, remap(tree, distance, 1.2, 8., .18, 1.))
+    coverage = remap(tree, random, .16, .91, .12, .34)
+    coverage = math(tree, "MULTIPLY", coverage, remap(tree, ray, .8, 8., .14, 1.))
+    face = remap(tree, _face_mask(tree, .7), 0., 1., .22, 1.)
+    opacity = math(tree, "MULTIPLY", coverage, math(tree, "MULTIPLY", head, math(tree, "MULTIPLY", edge, face)))
     clear = tree.nodes.new("ShaderNodeBsdfTransparent")
     veil = tree.nodes.new("ShaderNodeMixShader")
     set_input(tree, veil.inputs[0], opacity)
@@ -1006,14 +1026,34 @@ def rain_water():
     return mat, flash.outputs[0]
 
 
-def lightning_plasma(label):
-    mat, tree, _ = _new(f"Lightning {label} / icy cyan plasma")
-    plasma = tree.nodes.new("ShaderNodeEmission")
-    plasma.inputs["Color"].default_value = (.72, .88, 1., 1.)
-    plasma.inputs["Strength"].default_value = 0.
-    set_input(tree, tree.nodes.get("Material Output").inputs["Surface"], plasma.outputs[0])
-    mat.cycles.emission_sampling = "NONE"
-    return mat, plasma.inputs["Strength"]
+def lightning_plasma():
+    """Direct plasma core and tendrils with a smooth, front-only ionized sheath."""
+    descriptors = (("White-blue core", (.95, .98, 1.), 10.),
+                   ("Blue-violet corona", (.24, .50, 1.), 3.1),
+                   ("Blue tendrils", (.58, .78, 1.), 4.2))
+    palette, controls = [], []
+    for slot, (label, color, peak) in enumerate(descriptors):
+        mat, tree, shader = _new(f"Lightning / {label}")
+        tree.nodes.remove(shader)
+        plasma = tree.nodes.new("ShaderNodeEmission")
+        plasma.inputs["Color"].default_value = (*color, 1.)
+        plasma.inputs["Strength"].default_value = 0.
+        surface = plasma.outputs[0]
+        if slot == 1:
+            clear = tree.nodes.new("ShaderNodeBsdfTransparent")
+            blend = tree.nodes.new("ShaderNodeMixShader")
+            geometry = tree.nodes.new("ShaderNodeNewGeometry")
+            front = math(tree, "SUBTRACT", 1., geometry.outputs["Backfacing"])
+            density = math(tree, "MULTIPLY", .53, math(tree, "MULTIPLY", _face_mask(tree, 3.55), front))
+            set_input(tree, blend.inputs[0], density)
+            set_input(tree, blend.inputs[1], clear.outputs[0])
+            set_input(tree, blend.inputs[2], surface)
+            surface = blend.outputs[0]
+        set_input(tree, tree.nodes.get("Material Output").inputs["Surface"], surface)
+        mat.cycles.emission_sampling = "NONE"
+        palette.append(mat)
+        controls.append((plasma.inputs["Strength"], peak))
+    return palette, controls
 
 
 def hoof_dust():
