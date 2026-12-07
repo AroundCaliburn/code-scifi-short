@@ -9,11 +9,11 @@ import tempfile
 import numpy as np
 
 if __package__:
-    from .stage_layout import (ANCHORS, CROSS_BUSES, DISPLAY_Y, FPS, FRAME_COUNT,
-                               HERO_GATE, PITS, PYRAMID_CENTER, PYRAMID_HALF)
+    from .stage_layout import (ANCHORS, CAUSEWAY_WIDTH, CROSS_BUSES, DISPLAY_Y, FPS, FRAME_COUNT,
+                               HERO_GATE, PITS, PYLONS, PYRAMID_CENTER, PYRAMID_HALF)
 else:
-    from stage_layout import (ANCHORS, CROSS_BUSES, DISPLAY_Y, FPS, FRAME_COUNT,
-                              HERO_GATE, PITS, PYRAMID_CENTER, PYRAMID_HALF)
+    from stage_layout import (ANCHORS, CAUSEWAY_WIDTH, CROSS_BUSES, DISPLAY_Y, FPS, FRAME_COUNT,
+                              HERO_GATE, PITS, PYLONS, PYRAMID_CENTER, PYRAMID_HALF)
 
 CLOCK_PERIOD = 24
 GRID = 256
@@ -31,7 +31,7 @@ VLSI_CELL = 9.0
 VLSI_ORIGIN = (-4608.0, PYRAMID_CENTER[1] - 4608.0)
 VLSI_RANK_SPACING = 1.6
 VLSI_BUS_X, VLSI_BUS_Y, VLSI_JUNCTION = .85, .92, .99
-VLSI_RELIEF_RADII = 600., 3800.
+VLSI_RELIEF_RADII = 165., 3800.
 CPU_HISTORY = 20
 EXECUTION_LANES = 12
 EXECUTION_DELAYS = 48
@@ -50,6 +50,20 @@ HERO_GATE_DELAY = 6.0
 FLIP_FRAMES = 2.8
 
 EMPTY, CLOCK, ALU, REGISTER, MEMORY, IO, PLATFORM, BUS = range(8)
+
+
+def _cpu_clearances():
+    """Ground occupied by the permanent pyramid, open courts and elevated roads."""
+    x, y = PYRAMID_CENTER
+    half = PYRAMID_HALF + 22.
+    yield x - half, x + half, y - half, y + half
+    for pit in PITS:
+        left, right, low, high = pit.bounds
+        yield left - 8., right + 8., low - 8., high + 8.
+    spine = CAUSEWAY_WIDTH / 2 + 3.
+    yield -spine, spine, 29., 465.
+    for y in CROSS_BUSES:
+        yield -338., 338., y - 9., y + 9.
 
 
 @dataclass(frozen=True)
@@ -235,16 +249,15 @@ class Circuit:
         across = np.maximum(ix - center, center - ix - 1)
         x = VLSI_ORIGIN[0] + (ix + .5) * VLSI_CELL
         y = VLSI_ORIGIN[1] + (iy + .5) * VLSI_CELL
-        north = y - PYRAMID_CENTER[1]
         district_y, row = np.divmod(iy - center + 12, 102)
         offset = 19 + 11 * ((district_y + 1) % 3)
         district_x, column = np.divmod(across + offset, 114)
         east_west = (row <= 3 + district_y % 2) & (across >= 2)
         north_south = (column <= 2 + (district_x + district_y) % 3) | (across < 2)
         junction = (row <= 5 + district_y % 2) & ((column <= 4 + (district_x + district_y) % 3) | (across < 3))
-        reserve = ((np.abs(x) < 322) & (y > 65) & (y < 435))
-        reserve |= ((np.abs(x) < PYRAMID_HALF + 22) & (np.abs(north) < PYRAMID_HALF + 22))
-        reserve |= ((np.abs(x) < 81) & (y >= DISPLAY_Y[0] - 9) & (y <= DISPLAY_Y[1] + 9))
+        reserve = (np.abs(x) < 81) & (y >= DISPLAY_Y[0] - 9) & (y <= DISPLAY_Y[1] + 9)
+        for left, right, low, high in _cpu_clearances():
+            reserve |= ((x > left) & (x < right) & (y > low) & (y < high))
         bus = (east_west | north_south | junction) & ~reserve
         active = ~bus & ~reserve
 
@@ -377,7 +390,8 @@ class Circuit:
         margin = VLSI_CELL / np.sqrt(2)
         inner, outer = VLSI_RELIEF_RADII
         available = (radius >= inner + margin) & (radius <= outer - margin)
-        for left, right, top, bottom in (*exclusions, (-110, 25, -170, 78)):
+        towers = ((x - .27 * h, x + .27 * h, y - .24 * h, y + .24 * h) for x, y, h in PYLONS)
+        for left, right, top, bottom in (*_cpu_clearances(), *towers, *exclusions, (-110, 25, -170, 78)):
             i0, j0 = np.floor((np.array((left, top)) - VLSI_ORIGIN) / VLSI_CELL).astype(int)
             i1, j1 = np.ceil((np.array((right, bottom)) - VLSI_ORIGIN) / VLSI_CELL).astype(int)
             i0, j0, i1, j1 = np.clip((i0, j0, i1, j1), 0, VLSI_SIZE)
@@ -771,9 +785,13 @@ def self_test():
         radius = np.linalg.norm(centers - PYRAMID_CENTER, axis=1)
         assert np.all((VLSI_RELIEF_RADII[0] <= radius) & (radius <= VLSI_RELIEF_RADII[1]))
         half = np.where(rows[:, 5:6] > 0, rows[:, 2:4][:, ::-1], rows[:, 2:4]) * .5
-        x0, x1, y0, y1 = reserved
-        overlaps = (centers + half > (x0, y0)) & (centers - half < (x1, y1))
-        assert not overlaps.all(axis=1).any(), name
+        for x0, x1, y0, y1 in (reserved, *_cpu_clearances()):
+            overlaps = (centers + half > (x0, y0)) & (centers - half < (x1, y1))
+            assert not overlaps.all(axis=1).any(), name
+    near = np.concatenate(tuple(placements.values()))[:, :2] - PYRAMID_CENTER
+    near = near[np.linalg.norm(near, axis=1) < 600.]
+    assert all(np.count_nonzero((near[:, 0] * x > 0) & (near[:, 1] * y > 0)) > 80
+               for x in (-1, 1) for y in (-1, 1)), "The relief must reach every side of the core."
     assert sum(len(placements[name]) for name in ("Signal pylon", "Signal beacon")) >= 200
     assert np.count_nonzero((atlas[..., 0] > .5) != (sim.update_floorplan(FRAME_COUNT - 2)[..., 0] > .5)) > 100
     assert hero_signals(ANCHORS[0]) == (1, 1, 0)

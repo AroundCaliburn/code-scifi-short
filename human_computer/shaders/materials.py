@@ -357,7 +357,7 @@ def _die_paving(tree, x, y, module, packet):
     return slate, spots
 
 
-def _die_surface(tree, image, point, soil, distance, existing_ranks):
+def _die_surface(tree, image, point, soil, distance):
     """Recessed courtyards, parallel routing and 1.6 m rank detail for the outer die."""
     x, y, _ = split(tree, point)
     u, v = _die_uv(tree, x, y)
@@ -368,13 +368,12 @@ def _die_surface(tree, image, point, soil, distance, existing_ranks):
     inside = remap(tree, border, .447, .4999, 1, 0)
     strength = tree.nodes.new("ShaderNodeValue")
     strength.name = "Wide shot floorplan strength"
-    strength.outputs[0].default_value = 0
+    strength.outputs[0].default_value = 1
     blend = math(tree, "MULTIPLY", strength.outputs[0],
                  math(tree, "MULTIPLY", inside, math(tree, "GREATER_THAN", module, .08)))
 
     signal = _die_sample(tree, image, uv, "Linear")
-    bay, micro, bronze, terrace = _die_ranks(tree, signal, module, point, x, y, soil, distance,
-                                           math(tree, "SUBTRACT", 1, existing_ranks))
+    bay, micro, bronze, terrace = _die_ranks(tree, signal, module, point, x, y, soil, distance, 1.0)
     slate, spots = _die_paving(tree, x, y, module, packet)
     route = math(tree, "GREATER_THAN", module, .78)
     height = math(tree, "MULTIPLY", math(tree, "SUBTRACT", 1, route),
@@ -393,22 +392,33 @@ def _stone_pavers(tree, position, distance):
     return mix(tree, joint, slate, (.025, .019, .016, 1))
 
 
-def _rain_soak(tree, shader, color, roughness, dry_specular, wet_roughness):
+def _rain_soak(tree, shader, color, roughness, dry_specular, pooled_roughness):
     """Darken the substrate and let water-smoothed highlights read through the storm."""
     rain = tree.nodes.new("ShaderNodeValue")
     rain.name = "Rain wetness"
     wetness = rain.outputs[0]
     wetness.default_value = 0.
-    color = mix(tree, wetness, color, (.68, .68, .68, 1.), "MULTIPLY")
+    geo = tree.nodes.new("ShaderNodeNewGeometry")
+    point = geo.outputs["Position"]
+    broad = noise(tree, point, .080, 2.6, .61)
+    patches = noise(tree, point, .55, 2.0, .60)
+    basin = math(tree, "ADD", math(tree, "MULTIPLY", broad, .73), math(tree, "MULTIPLY", patches, .27))
+    up = remap(tree, split(tree, geo.outputs["True Normal"])[2], .61, .94)
+    puddle = math(tree, "MULTIPLY", up, remap(tree, basin, .52, .71))
+    pooling = math(tree, "MULTIPLY", wetness, puddle)
+    color = mix(tree, wetness, color, (.76, .76, .76, 1.), "MULTIPLY")
+    color = mix(tree, pooling, color, (.75, .79, .83, 1.), "MULTIPLY")
     rough = tree.nodes.new("ShaderNodeMix")
     rough.data_type = "FLOAT"
+    wet_roughness = remap(tree, puddle, 0., 1., .52, pooled_roughness)
     for index, value in ((0, wetness), (2, roughness), (3, wet_roughness)):
         set_input(tree, rough.inputs[index], value)
-    specular = math(tree, "ADD", dry_specular, math(tree, "MULTIPLY", wetness, .14))
+    specular = math(tree, "ADD", dry_specular, math(tree, "ADD", math(tree, "MULTIPLY", wetness, .035),
+                                                   math(tree, "MULTIPLY", pooling, .11)))
     set_input(tree, shader.inputs["Base Color"], color)
     set_input(tree, shader.inputs["Roughness"], rough.outputs[0])
     set_input(tree, shader.inputs["Specular IOR Level"], specular)
-    return color, wetness
+    return color, pooling
 
 
 def spine_paving():
@@ -419,7 +429,7 @@ def spine_paving():
     distance = tree.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
     base = _stone_pavers(tree, position, distance)
     color, rough, normal = _apply_snow_blanket(tree, base, .93, geo.outputs["Normal"], position, normal_z, scale=.08)
-    _rain_soak(tree, shader, color, rough, .08, .24)
+    _rain_soak(tree, shader, color, rough, .08, .26)
     set_input(tree, shader.inputs["Normal"], normal)
     return mat
 
@@ -557,7 +567,7 @@ def die_slate_material(floorplan):
     distance = tree.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
     base_color = mix(tree, .26, paving, _stone_pavers(tree, point, distance))
     color, rough, normal = _apply_snow_blanket(tree, base_color, .88, geo.outputs["Normal"], point, normal_z, scale=.06)
-    _rain_soak(tree, shader, color, rough, .13, .24)
+    _rain_soak(tree, shader, color, rough, .13, .26)
     set_input(tree, shader.inputs["Normal"], normal)
     return mat
 
@@ -599,10 +609,9 @@ def ground_material(image, floorplan):
     dx, dy = RANK_SPACING
     color, relief, glint = _formation(tree, dirt, x, y, dx, dy, (start_x - dx/2, start_y - dy/2),
                                       distance, coverage, white, position)
-    core_population = math(tree, "MULTIPLY", _band(tree, x, -366, 366), _band(tree, y, -38, 850))
-    old_ranks = math(tree, "MULTIPLY", core_population,
-                     math(tree, "MULTIPLY", present, remap(tree, distance, *REGIMENT_FADE, 1, 0)))
-    amount, chip, trenches, shine, strength = _die_surface(tree, floorplan, position, dirt, distance, old_ranks)
+    # The floorplan reserves the occupied courtyards and pyramid in atlas space.
+    # It supplies ranks throughout the basin at every distance.
+    amount, chip, trenches, shine, strength = _die_surface(tree, floorplan, position, dirt, distance)
     color = mix(tree, amount, color, chip)
     values = []
     for base, upgrade in ((relief, trenches), (glint, shine)):
@@ -622,7 +631,7 @@ def ground_material(image, floorplan):
     color, final_rough, final_normal = _apply_snow_blanket(
         tree, color, base_rough, bump.outputs[0], position, normal_z, scale=.055,
     )
-    color, wetness = _rain_soak(tree, shader, color, final_rough, .13, .30)
+    color, pooling = _rain_soak(tree, shader, color, final_rough, .13, .30)
     set_input(tree, shader.inputs["Normal"], final_normal)
     set_input(tree, shader.inputs["Metallic"], math(tree, "MULTIPLY", glint, .62))
     diffuse = tree.nodes.new("ShaderNodeBsdfDiffuse")
@@ -630,7 +639,7 @@ def ground_material(image, floorplan):
     set_input(tree, diffuse.inputs["Normal"], final_normal)
     surface = tree.nodes.new("ShaderNodeMixShader")
     matte = remap(tree, distance, 65, 410, .04, 1)
-    matte = math(tree, "MULTIPLY", matte, math(tree, "SUBTRACT", 1, math(tree, "MULTIPLY", wetness, .68)))
+    matte = math(tree, "MULTIPLY", matte, math(tree, "SUBTRACT", 1, math(tree, "MULTIPLY", pooling, .61)))
     set_input(tree, surface.inputs[0], math(tree, "MULTIPLY", matte, math(tree, "SUBTRACT", 1, glint)))
     set_input(tree, surface.inputs[1], shader.outputs[0])
     set_input(tree, surface.inputs[2], diffuse.outputs[0])
@@ -932,7 +941,7 @@ def airborne_mote(*, ember=False):
         frost = tree.nodes.new("ShaderNodeValue")
         frost.name = "Winter flurries"
         set_input(tree, shader.inputs["Base Color"], mix(tree, frost.outputs[0],
-                  (.48, .34, .21, 1), (.90, .95, 1.0, 1)))
+                  (.48, .34, .21, 1), (.94, .97, 1., 1)))
         shader.inputs["Roughness"].default_value = .90
         shader.inputs["Specular IOR Level"].default_value = .08
         transmission = tree.nodes.new("ShaderNodeBsdfTranslucent")
@@ -942,12 +951,19 @@ def airborne_mote(*, ember=False):
         light_through.inputs[0].default_value = .46
         set_input(tree, light_through.inputs[1], shader.outputs[0])
         set_input(tree, light_through.inputs[2], transmission.outputs[0])
+        ice_bounce = tree.nodes.new("ShaderNodeEmission")
+        ice_bounce.inputs["Color"].default_value = (.78, .88, 1., 1)
+        set_input(tree, ice_bounce.inputs["Strength"], math(tree, "MULTIPLY", frost.outputs[0], .18))
+        lit = tree.nodes.new("ShaderNodeAddShader")
+        set_input(tree, lit.inputs[0], light_through.outputs[0])
+        set_input(tree, lit.inputs[1], ice_bounce.outputs[0])
         clear = tree.nodes.new("ShaderNodeBsdfTransparent")
         softness = tree.nodes.new("ShaderNodeMixShader")
-        set_input(tree, softness.inputs[0], remap(tree, frost.outputs[0], 0.0, 1.0, .58, .88))
+        set_input(tree, softness.inputs[0], remap(tree, frost.outputs[0], 0.0, 1.0, .58, .96))
         set_input(tree, softness.inputs[1], clear.outputs[0])
-        set_input(tree, softness.inputs[2], light_through.outputs[0])
+        set_input(tree, softness.inputs[2], lit.outputs[0])
         set_input(tree, output.inputs["Surface"], softness.outputs[0])
+        mat.cycles.emission_sampling = "NONE"
     return mat
 
 
@@ -955,18 +971,49 @@ def rain_water():
     """Thin silver-blue water that transmits the sky and catches practical lights."""
     mat, tree, shader = _new("Monsoon / translucent rainwater")
     for name, value in (
-        ("Base Color", (.58, .74, .92, 1)), ("Roughness", .15),
-        ("IOR", 1.333), ("Specular IOR Level", .58), ("Transmission Weight", .58),
+        ("Base Color", (.49, .66, .83, 1)), ("Roughness", .10),
+        ("IOR", 1.333), ("Specular IOR Level", .63),
     ):
         shader.inputs[name].default_value = value
     translucent = tree.nodes.new("ShaderNodeBsdfTranslucent")
     translucent.inputs["Color"].default_value = (.63, .76, .92, 1)
     scatter = tree.nodes.new("ShaderNodeMixShader")
-    scatter.inputs[0].default_value = .35
+    scatter.inputs[0].default_value = .27
     set_input(tree, scatter.inputs[1], shader.outputs[0])
     set_input(tree, scatter.inputs[2], translucent.outputs[0])
-    set_input(tree, tree.nodes.get("Material Output").inputs["Surface"], scatter.outputs[0])
-    return mat
+    flash = tree.nodes.new("ShaderNodeValue")
+    flash.name = "Lightning on rainfall"
+    flash.outputs[0].default_value = 0.
+    rim = tree.nodes.new("ShaderNodeEmission")
+    rim.inputs["Color"].default_value = (.62, .78, .98, 1.)
+    strength = math(tree, "MULTIPLY_ADD", flash.outputs[0], .58)
+    strength.node.inputs[2].default_value = .32
+    set_input(tree, rim.inputs["Strength"], strength)
+    water = tree.nodes.new("ShaderNodeAddShader")
+    set_input(tree, water.inputs[0], scatter.outputs[0])
+    set_input(tree, water.inputs[1], rim.outputs[0])
+    random = tree.nodes.new("ShaderNodeObjectInfo").outputs["Random"]
+    opacity = remap(tree, random, .18, .85, .06, .24)
+    distance = tree.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
+    opacity = math(tree, "MULTIPLY", opacity, remap(tree, distance, 1.2, 8., .18, 1.))
+    clear = tree.nodes.new("ShaderNodeBsdfTransparent")
+    veil = tree.nodes.new("ShaderNodeMixShader")
+    set_input(tree, veil.inputs[0], opacity)
+    set_input(tree, veil.inputs[1], clear.outputs[0])
+    set_input(tree, veil.inputs[2], water.outputs[0])
+    set_input(tree, tree.nodes.get("Material Output").inputs["Surface"], veil.outputs[0])
+    mat.cycles.emission_sampling = "NONE"
+    return mat, flash.outputs[0]
+
+
+def lightning_plasma(label):
+    mat, tree, _ = _new(f"Lightning {label} / icy cyan plasma")
+    plasma = tree.nodes.new("ShaderNodeEmission")
+    plasma.inputs["Color"].default_value = (.72, .88, 1., 1.)
+    plasma.inputs["Strength"].default_value = 0.
+    set_input(tree, tree.nodes.get("Material Output").inputs["Surface"], plasma.outputs[0])
+    mat.cycles.emission_sampling = "NONE"
+    return mat, plasma.inputs["Strength"]
 
 
 def hoof_dust():

@@ -32,7 +32,7 @@
 | :---: | :---: |
 | ![Beat 1 Blizzard and 3D Snowdrifts](human_computer/docs/showcase/f120.jpg) | ![Beat 2 Thawing Basin and Cavalry](human_computer/docs/showcase/f260.jpg) |
 
-| Beat 3 · 倾盆暴雨与湿润反光金字塔 (`f720`) | Beat 4 · 终幕压迫感三日凌空与长城烽火 (`f1020`) |
+| Beat 3 · 倾盆暴雨、分叉落雷与 6.1 万实例芯片盆地 (`f768`) | Beat 4 · 终幕压迫感三日凌空与长城烽火 (`f1020`) |
 | :---: | :---: |
 | ![Beat 3 CPU Pyramid and God Rays](human_computer/docs/showcase/f720.jpg) | ![Beat 4 Great Wall Beacons and Triple Suns](human_computer/docs/showcase/f1020.jpg) |
 
